@@ -32,10 +32,18 @@ ERROR_PERCENTILES = {
     95: 29.9,
 }
 
+# Wording matches SEBI's PR No. 75/2026 (23 Nov 2026), "Advisory Regarding
+# Unregulated Pre-listing Premium often called as Grey Market Premium
+# (GMP) for Upcoming Initial Public Offers (IPOs)" - verified against the
+# official PDF, not a paraphrase. That advisory tells investors not to
+# treat GMP "as an indicator of listing price or expected returns", which
+# is also why this estimate's label (below, in format_prediction) no
+# longer says "Predicted Listing Gain".
 DISCLAIMER = (
-    "Based on GMP % (grey market premium - an unofficial, informal "
-    "indicator; not exchange-verified). This is a statistical estimate, "
-    "not advice."
+    "Based on GMP % (grey market premium) - unofficial and unregulated, "
+    "and not an indicator of listing price. SEBI has advised against "
+    "relying on it (PR No. 75/2026). This is a statistical estimate, "
+    "not investment advice."
 )
 
 
@@ -61,11 +69,13 @@ def predict_listing_gain(gmp_pct: float) -> Prediction:
 
 
 def format_prediction(p: Prediction) -> str:
-    """The exact wording the design doc's 'Output presentation' section
-    specifies - point estimate, the asymmetric range with its caveat, and
-    the disclaimer, never a bare number."""
+    """Point estimate, the asymmetric range with its caveat, and the
+    disclaimer, never a bare number. The label deliberately avoids
+    "Predicted Listing Gain" (see DISCLAIMER's comment on SEBI PR
+    No. 75/2026) - this and the design doc's original "Output
+    presentation" section otherwise match."""
     return (
-        f"Predicted Listing Gain: {p.point:+.1f}%\n"
+        f"GMP-based estimate (not a listing-price prediction): {p.point:+.1f}%\n"
         f"Historically, actual outcomes for a similar prediction have ranged from "
         f"about {p.low:+.0f}% to {p.high:+.0f}% (5th-95th percentile of past "
         f"prediction errors) - the spread is NOT symmetric; big positive "

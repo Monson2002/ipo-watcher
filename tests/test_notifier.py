@@ -1,4 +1,6 @@
-from ipo_watcher import notifier
+import html
+
+from ipo_watcher import notifier, scoring
 
 ROWS = [
     {
@@ -265,6 +267,20 @@ def test_build_application_open_html_shows_company_and_gmp():
     assert "18.4%" in html_body
     assert "Gaurik Fashions Limited" in html_body
     assert "9.0%" in html_body
+
+
+def test_build_application_open_body_includes_sebi_disclaimer():
+    # This is the one place GMP was shown with zero caveat at all - SEBI's
+    # PR No. 75/2026 advises against presenting GMP as a listing-price
+    # signal, so every GMP mention needs the disclaimer, not just the
+    # ones that already go through scoring.format_prediction.
+    body = notifier.build_application_open_body(APPLICATION_OPEN_ROWS)
+    assert scoring.DISCLAIMER in body
+
+
+def test_build_application_open_html_includes_sebi_disclaimer():
+    html_body = notifier.build_application_open_html(APPLICATION_OPEN_ROWS)
+    assert html.escape(scoring.DISCLAIMER) in html_body
 
 
 def test_send_application_open_alert_returns_true_and_sends_nothing_when_no_rows():

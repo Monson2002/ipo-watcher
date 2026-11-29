@@ -3,7 +3,7 @@ import logging
 
 import requests
 
-from . import config
+from . import config, scoring
 
 log = logging.getLogger("ipo_watcher.notifier")
 
@@ -157,6 +157,8 @@ def _application_open_fragment(r):
 
 def build_application_open_body(rows):
     lines = [_application_open_fragment(r) for r in rows]
+    lines.append("")
+    lines.append(scoring.DISCLAIMER)
     return "\n".join(lines).strip() + "\n"
 
 
@@ -168,6 +170,8 @@ def build_application_open_html(rows):
         <div style="font-size:16px;font-weight:600;color:#111827;margin:0 0 4px;">{html.escape(r['company_name'])}</div>
         <div style="font-size:14px;color:#374151;">Opens for bidding today - GMP at {r['gmp_pct']:.1f}%</div>
       </div>""")
+    cards.append(f"""
+      <div style="font-size:12px;color:#9ca3af;padding-top:12px;">{html.escape(scoring.DISCLAIMER)}</div>""")
     count = len(rows)
     subtitle = f"{count} IPO{'' if count == 1 else 's'} open{'s' if count == 1 else ''} for bidding today"
     return _HTML_WRAPPER.format(subtitle=subtitle, cards="".join(cards))

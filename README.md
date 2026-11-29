@@ -5,8 +5,10 @@ and emails an alert when a new one appears. Also polls live Grey Market
 Premium (GMP) data and sends three kinds of follow-up email: GMP first
 becoming available or moving ≥5 percentage points, a one-time "opens for
 bidding today" alert the day an IPO's application window actually opens,
-and a Listing Gain prediction included in the original filing alert once
-GMP data exists.
+and a GMP-based gain estimate included in the original filing alert once
+GMP data exists — deliberately not labeled a "prediction," and always
+shown with a disclaimer, per SEBI's PR No. 75/2026 advisory against
+treating GMP as a listing-price indicator (see `ipo_watcher/scoring.py`).
 
 ## Setup
 

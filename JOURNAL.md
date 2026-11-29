@@ -673,3 +673,42 @@ happened and why*, not the technical detail.
   staged against a now-ancient copy), and dropped the one leftover git
   stash after confirming everything in it was either already committed
   or no longer safely reusable. Tests: 189 passing.
+
+## 2026-11-29 — SEBI tells the market to stop treating GMP as a price signal
+
+- Got an email from IPO Guru (the GMP data provider) passing along a
+  real SEBI advisory: PR No. 75/2026, 23 November 2026, telling
+  SEBI-registered intermediaries to stop publishing GMP figures, and
+  telling investors generally not to treat GMP as an indicator of
+  listing price or expected returns. Didn't take IPO Guru's paraphrase
+  at face value — found and read the actual official PDF from
+  sebi.gov.in directly (after a few wrong turns: two other November
+  press releases turned up first in search, and the site's own listing
+  page blocks automated fetches, same WAF behavior the SEBI collector
+  already works around). Saved the verified text to memory.
+- Worked through what it actually means for this project rather than
+  reflexively adding a banner everywhere: the "stop publishing GMP"
+  instruction is scoped to registered intermediaries, which this
+  personal, single-recipient tool isn't. The "don't treat GMP as a
+  price/return indicator" investor guidance is the part that actually
+  applies, and it's also exactly what `scoring.py`'s old "Predicted
+  Listing Gain" label was doing. Relabeled it to "GMP-based estimate
+  (not a listing-price prediction)," reworded the disclaimer to SEBI's
+  own language, and added the same disclaimer to the one email type
+  that had shown a bare GMP% with no caveat at all (the application-open
+  alert) — the formula itself didn't change, only what it's called and
+  how it's framed.
+- Got asked directly whether "GMP-based estimate" was really enough to
+  satisfy "the rules" - a fair challenge. Worked through the distinction
+  for real: relabeling addresses the investor-guidance principle, but
+  does nothing for the binding "stop displaying GMP figures" rule if
+  that rule actually applied here. It doesn't, for a personal tool - but
+  that surfaced the bigger, separate question of what happens if this
+  ever gets monetized. Flagged that distributing GMP data and a
+  listing-gain-style estimate to paying users starts to look like
+  exactly what SEBI's Research Analyst / Investment Adviser
+  registration regime exists to cover - a different and much stricter
+  problem than a GMP display rule, and not something to reason through
+  via wording changes. Decided to leave it as a personal tool for now
+  and treat monetization as its own future decision requiring real
+  legal review, not a corollary of today's copy fix. Tests: 192 passing.

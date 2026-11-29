@@ -57,7 +57,7 @@ def test_send_pending_alert_includes_predicted_gain_when_gmp_available(tmp_path)
     with patch("ipo_watcher.run.notifier.send_alert", return_value=True) as mock_send:
         run.send_pending_alert(conn)
     sent_rows = mock_send.call_args[0][0]
-    assert "Predicted Listing Gain: +18.5%" in sent_rows[0]["gmp_prediction"]
+    assert "GMP-based estimate (not a listing-price prediction): +18.5%" in sent_rows[0]["gmp_prediction"]
 
     conn.close()
 
@@ -76,7 +76,7 @@ def test_send_pending_alert_shows_no_longer_applicable_for_already_listed_compan
         run.send_pending_alert(conn)
     sent_rows = mock_send.call_args[0][0]
     assert sent_rows[0]["gmp_prediction"] == "Already listed - GMP prediction no longer applicable."
-    assert "Predicted Listing Gain" not in sent_rows[0]["gmp_prediction"]
+    assert "GMP-based estimate" not in sent_rows[0]["gmp_prediction"]
     assert db.get_last_notified_gmp_pct(conn, company_id) is None
 
     conn.close()
