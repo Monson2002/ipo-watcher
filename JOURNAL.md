@@ -712,3 +712,35 @@ happened and why*, not the technical detail.
   via wording changes. Decided to leave it as a personal tool for now
   and treat monetization as its own future decision requiring real
   legal review, not a corollary of today's copy fix. Tests: 192 passing.
+
+## 2026-12-05 — lowered the GMP-movement threshold, and made it tunable
+
+- Wanted the "GMP moved" alert to fire on smaller moves - brought the
+  threshold down from 5 percentage points to 3. Had to re-pick the
+  values in one boundary test (the one that pins the exact-threshold
+  float-rounding bug this code already guards against) and fix another
+  whose "below threshold" move had quietly become an "at threshold"
+  move under the new number.
+- Asked whether `MAX_PAGES`/`REQUEST_DELAY_SECONDS`/
+  `GMP_MOVEMENT_THRESHOLD` should all live in `.env` instead of as code
+  constants. Only agreed with myself on the last one - the other two
+  are safety-cap/rate-limit implementation details tied to one specific
+  site's behavior, not business rules, and there's only one deployment
+  anyway. Moved `GMP_MOVEMENT_THRESHOLD` into `config.py` as an optional
+  env override (default 3.0) and scanned the rest of the package for
+  anything similar - found several more constants (the SEBI/IPO Guru
+  endpoint URLs, the frozen scoring formula's coefficients, assorted
+  `TIMEOUT`/`MAX_RETRIES`/`USER_AGENT` values) and deliberately left all
+  of them as code, since each is either a verified fact about a
+  third-party site, part of a statistically-fit model, or an
+  implementation detail with no real per-environment variation -
+  turning those into env vars would just be a way to silently break
+  something with no code review catching it.
+- Caught my own gap before it mattered: adding the env var to
+  `config.py`/`.env.example` alone wouldn't actually change production
+  behavior, since the GMP poller's GitHub Actions workflow only passes
+  through the four secrets it already knew about. Wired
+  `GMP_MOVEMENT_THRESHOLD` into `gmp-poller.yml`'s env block too, as an
+  optional repo secret (same empty-string-means-unset handling as
+  everything else), so a value set there actually reaches the
+  scheduled runs. Tests: 194 passing.

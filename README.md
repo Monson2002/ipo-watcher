@@ -54,7 +54,8 @@ race on that commit.
   times.
 
 Required repo secrets: `RESEND_API_KEY`, `ALERT_FROM`, `ALERT_TO` (both
-workflows), plus `IPO_GURU_API_KEY` (poller only). Trigger either workflow
+workflows), plus `IPO_GURU_API_KEY` and the optional `GMP_MOVEMENT_THRESHOLD`
+(poller only — leave unset for the 3.0 default). Trigger either workflow
 manually via `workflow_dispatch` in the Actions tab to test without waiting
 for the schedule.
 

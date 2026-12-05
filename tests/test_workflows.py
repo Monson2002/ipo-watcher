@@ -85,7 +85,10 @@ def test_poller_workflow_secret_names_match_config():
     wf = _load("gmp-poller.yml")
     step = _find_step(wf, lambda s: "ipo_watcher.gmp_source" in s.get("run", ""))
     env = step.get("env", {})
-    assert set(env.keys()) == {"RESEND_API_KEY", "ALERT_FROM", "ALERT_TO", "IPO_GURU_API_KEY"}
+    assert set(env.keys()) == {
+        "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO", "IPO_GURU_API_KEY",
+        "GMP_MOVEMENT_THRESHOLD",
+    }
     for value in env.values():
         assert value.startswith("${{ secrets.")
 

@@ -44,6 +44,7 @@ jobs:
           ALERT_FROM: ${{ secrets.ALERT_FROM }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
           IPO_GURU_API_KEY: ${{ secrets.IPO_GURU_API_KEY }}
+          GMP_MOVEMENT_THRESHOLD: ${{ secrets.GMP_MOVEMENT_THRESHOLD }}
 
       - name: Show run log
         if: always()
