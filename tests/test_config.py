@@ -25,3 +25,17 @@ def test_alert_from_defaults_to_resend_onboarding_address(monkeypatch):
     import importlib
     importlib.reload(config)
     assert config.ALERT_FROM == "onboarding@resend.dev"
+
+
+def test_gmp_movement_threshold_defaults_to_3_0(monkeypatch):
+    monkeypatch.setenv("GMP_MOVEMENT_THRESHOLD", "")
+    import importlib
+    importlib.reload(config)
+    assert config.GMP_MOVEMENT_THRESHOLD == 3.0
+
+
+def test_gmp_movement_threshold_reads_real_override(monkeypatch):
+    monkeypatch.setenv("GMP_MOVEMENT_THRESHOLD", "2.5")
+    import importlib
+    importlib.reload(config)
+    assert config.GMP_MOVEMENT_THRESHOLD == 2.5

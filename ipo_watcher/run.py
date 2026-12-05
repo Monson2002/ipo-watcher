@@ -8,7 +8,6 @@ from . import config, db, sebi_source, downloader, notifier, scoring
 
 MAX_PAGES = 20  # safety cap; normal runs stop once a page yields nothing new
 REQUEST_DELAY_SECONDS = 0.5  # courtesy delay between outbound requests
-GMP_MOVEMENT_THRESHOLD = 5.0  # percentage points, absolute
 log = logging.getLogger("ipo_watcher.run")
 
 
@@ -169,7 +168,7 @@ def send_gmp_update_alerts(conn):
         # time for a company we've already told the user about — that's
         # inherently notify-worthy, not a "move" to measure against the
         # threshold.
-        if last_notified is not None and round(abs(latest_pct - last_notified), 6) < GMP_MOVEMENT_THRESHOLD:
+        if last_notified is not None and round(abs(latest_pct - last_notified), 6) < config.GMP_MOVEMENT_THRESHOLD:
             continue
         company_row = conn.execute(
             "SELECT name FROM companies WHERE id = ?", (company_id,)

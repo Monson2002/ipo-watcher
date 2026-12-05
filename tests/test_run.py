@@ -287,7 +287,10 @@ def test_send_gmp_update_alerts_sends_when_threshold_crossed(tmp_path):
 def test_send_gmp_update_alerts_sends_on_exact_threshold_move_despite_float_rounding(tmp_path):
     conn = db.connect(str(tmp_path / "gmp_update_boundary.db"))
     db.init_db(conn)
-    _seed_company_with_history(conn, "Acme Robotics Ltd", last_notified_pct=4.20, latest_gmp_pct=9.20)
+    # 4.02 - 1.02 == 2.9999999999999996 in raw floating point (less than
+    # the 3.0 threshold without rounding) despite being an exact 3.0pp
+    # move conceptually - this is exactly the case round(..., 6) guards.
+    _seed_company_with_history(conn, "Acme Robotics Ltd", last_notified_pct=1.02, latest_gmp_pct=4.02)
 
     with patch("ipo_watcher.run.notifier.send_gmp_update_alert", return_value=True) as mock_send:
         run.send_gmp_update_alerts(conn)
@@ -313,7 +316,7 @@ def test_send_gmp_update_alerts_triggers_on_decrease_too(tmp_path):
 def test_send_gmp_update_alerts_skips_below_threshold_and_does_not_reset_baseline(tmp_path):
     conn = db.connect(str(tmp_path / "gmp_update3.db"))
     db.init_db(conn)
-    company_id = _seed_company_with_history(conn, "Acme Robotics Ltd", last_notified_pct=10.0, latest_gmp_pct=13.0)
+    company_id = _seed_company_with_history(conn, "Acme Robotics Ltd", last_notified_pct=10.0, latest_gmp_pct=11.5)
 
     with patch("ipo_watcher.run.notifier.send_gmp_update_alert", return_value=True) as mock_send:
         run.send_gmp_update_alerts(conn)
