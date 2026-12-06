@@ -4,7 +4,7 @@ import logging.handlers
 import os
 import time
 
-from . import config, db, sebi_source, downloader, notifier, scoring
+from . import config, db, sebi_source, downloader, notifier, scoring, watch_links
 
 MAX_PAGES = 20  # safety cap; normal runs stop once a page yields nothing new
 REQUEST_DELAY_SECONDS = 0.5  # courtesy delay between outbound requests
@@ -110,6 +110,20 @@ def download_pending_pdfs(conn):
     log.info("Downloaded %d PDF(s)", downloaded)
 
 
+def _attach_watch_link(conn, row, company_id):
+    """Sets watch_link_text/watch_link_url on row, or leaves both unset if
+    the Worker isn't configured yet (watch_links returns None)."""
+    if db.is_watching(conn, company_id):
+        url = watch_links.build_unwatch_url(company_id)
+        text = "Stop watching"
+    else:
+        url = watch_links.build_watch_url(company_id)
+        text = "Watch this IPO"
+    if url is not None:
+        row["watch_link_text"] = text
+        row["watch_link_url"] = url
+
+
 def _gmp_prediction_text(conn, company_id):
     if db.get_latest_is_listed(conn, company_id):
         return None, "Already listed - GMP prediction no longer applicable."
@@ -130,6 +144,7 @@ def send_pending_alert(conn):
         row = dict(r)
         gmp_pct, prediction_text = _gmp_prediction_text(conn, row["company_id"])
         row["gmp_prediction"] = prediction_text
+        _attach_watch_link(conn, row, row["company_id"])
         if gmp_pct is not None:
             pending_notifications.append((row["company_id"], gmp_pct))
         enriched_rows.append(row)
@@ -145,17 +160,67 @@ def send_pending_alert(conn):
         return False
 
 
-def send_application_open_alerts(rows):
+def send_listing_day_alerts(rows):
+    return notifier.send_listing_day_alert(rows)
+
+
+def send_watch_rejected(company_name, reason):
+    return notifier.send_watch_rejected_email(company_name, reason)
+
+
+def send_application_open_alerts(conn, rows):
     """Thin wrapper so gmp_source.py's cron entry calls into run.py for
     alerting (matching send_gmp_update_alerts), keeping gmp_source.py as
-    pure fetch/store."""
+    pure fetch/store. Also attaches each row's watch/unwatch link."""
+    for row in rows:
+        _attach_watch_link(conn, row, row["company_id"])
     return notifier.send_application_open_alert(rows)
+
+
+def send_watch_digest(conn):
+    today = datetime.datetime.now(config.IST).date().isoformat()
+    rows = []
+    for company_id in db.get_watched_company_ids(conn):
+        is_listed = db.get_latest_is_listed(conn, company_id)
+        close_date = db.get_latest_close_date(conn, company_id)
+        if is_listed or (close_date is not None and close_date < today):
+            continue
+        if db.has_sent_watch_digest_today(conn, company_id, today):
+            continue
+        gmp_pct = db.get_latest_gmp_pct(conn, company_id)
+        if gmp_pct is None:
+            continue
+        company_row = conn.execute("SELECT name FROM companies WHERE id = ?", (company_id,)).fetchone()
+        days_to_close = None
+        if close_date is not None:
+            days_to_close = (datetime.date.fromisoformat(close_date) - datetime.date.fromisoformat(today)).days
+        digest_row = {
+            "company_id": company_id,
+            "company_name": company_row["name"],
+            "gmp_pct": gmp_pct,
+            "close_date": close_date,
+            "days_to_close": days_to_close,
+            "prediction_text": scoring.format_prediction(scoring.predict_listing_gain(gmp_pct)),
+        }
+        _attach_watch_link(conn, digest_row, company_id)
+        rows.append(digest_row)
+    if not rows:
+        return True
+    if notifier.send_watch_digest_email(rows):
+        for r in rows:
+            db.record_watch_digest_notification(conn, r["company_id"], today)
+        return True
+    return False
 
 
 def send_gmp_update_alerts(conn):
     today = datetime.datetime.now(config.IST).date().isoformat()
     rows = []
     for company_id in db.get_filing_notified_company_ids(conn):
+        if db.is_watching(conn, company_id):
+            # Watching replaces this threshold alert with the daily
+            # digest (send_watch_digest) — never both.
+            continue
         is_listed = db.get_latest_is_listed(conn, company_id)
         close_date = db.get_latest_close_date(conn, company_id)
         if is_listed or (close_date is not None and close_date < today):
@@ -173,13 +238,15 @@ def send_gmp_update_alerts(conn):
         company_row = conn.execute(
             "SELECT name FROM companies WHERE id = ?", (company_id,)
         ).fetchone()
-        rows.append({
+        row = {
             "company_name": company_row["name"],
             "old_pct": last_notified,
             "new_pct": latest_pct,
             "prediction_text": scoring.format_prediction(scoring.predict_listing_gain(latest_pct)),
             "closing_today": close_date == today,
-        })
+        }
+        _attach_watch_link(conn, row, company_id)
+        rows.append(row)
         db.record_gmp_notification(conn, company_id, latest_pct)
     if rows:
         plural = "y" if len(rows) == 1 else "ies"

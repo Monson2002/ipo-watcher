@@ -38,6 +38,16 @@ def _parse_is_listed(value):
     return None
 
 
+def _parse_optional_float(value):
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 def _parse_close_date(value):
     if isinstance(value, str) and _CLOSE_DATE_RE.match(value):
         return value
@@ -52,6 +62,8 @@ class GmpRow:
     close_date: str | None = None
     is_listed: bool | None = None
     open_date: str | None = None
+    listing_price: float | None = None
+    listing_gain_percent: float | None = None
 
 
 def _extract_entries(response_json):
@@ -99,6 +111,8 @@ def parse_gmp_listing(response_json):
             close_date=_parse_close_date(entry.get("close_date")),
             is_listed=_parse_is_listed(entry.get("is_listed")),
             open_date=_parse_close_date(entry.get("open_date")),
+            listing_price=_parse_optional_float(entry.get("listing_price")),
+            listing_gain_percent=_parse_optional_float(entry.get("listing_gain_percent")),
         ))
     return rows
 
@@ -147,23 +161,26 @@ def fetch_gmp_listing():
 def poll_gmp_snapshots(conn):
     if not config.IPO_GURU_API_KEY:
         log.error("GMP poll skipped: IPO_GURU_API_KEY is not configured")
-        return {"matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": []}
+        return {"matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [], "listed_today": []}
     try:
         response_json = fetch_gmp_listing()
     except requests.HTTPError as exc:
         log.error("GMP poll aborted: HTTP error %s", exc)
-        return {"matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": []}
+        return {"matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [], "listed_today": []}
     except requests.RequestException as exc:
         log.error("GMP poll aborted: network error %s", exc)
-        return {"matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": []}
+        return {"matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [], "listed_today": []}
 
     today = _today()
+    watched_ids = set(db.get_watched_company_ids(conn))
     rows = parse_gmp_listing(response_json)
     total_entries = len(_extract_entries(response_json))
     skipped_errors = total_entries - len(rows)
     matched = unmatched = 0
     opens_today = []
     opens_today_company_ids = set()
+    listed_today = []
+    listed_today_company_ids = set()
     for row in rows:
         company_id = match_company(conn, row.company_name)
         if company_id is None:
@@ -193,14 +210,34 @@ def poll_gmp_snapshots(conn):
                 "open_date": row.open_date,
             })
             opens_today_company_ids.add(company_id)
+        # Listing-day detection is restricted to watched companies and
+        # retries until a real listing_price is available (IPO Guru can
+        # report is_listed=True before it populates the price) — see
+        # 2026-12-05-watch-ipo-design.md's "gmp_source.py changes".
+        if (
+            company_id in watched_ids
+            and row.is_listed
+            and row.listing_price is not None
+            and company_id not in listed_today_company_ids
+            and not db.has_notified_listing_day(conn, company_id)
+        ):
+            listed_today.append({
+                "company_id": company_id,
+                "company_name": row.company_name,
+                "gmp_pct": row.gmp_pct,
+                "listing_price": row.listing_price,
+                "listing_gain_percent": row.listing_gain_percent,
+            })
+            listed_today_company_ids.add(company_id)
         db.record_gmp_snapshot(
             conn, company_id, row.gmp_pct, row.gmp_rupees,
             close_date=row.close_date, is_listed=row.is_listed, open_date=row.open_date,
+            listing_price=row.listing_price, listing_gain_percent=row.listing_gain_percent,
         )
         matched += 1
     result = {
         "matched": matched, "unmatched": unmatched, "skipped_errors": skipped_errors,
-        "failed": False, "opens_today": opens_today,
+        "failed": False, "opens_today": opens_today, "listed_today": listed_today,
     }
     log.info(
         "GMP poll: %d matched, %d unmatched, %d skipped (malformed)",
@@ -223,12 +260,21 @@ def main():
             ok = False
         opens_today = poll_result.get("opens_today") or []
         if opens_today:
-            if _run.send_application_open_alerts(opens_today):
+            if _run.send_application_open_alerts(conn, opens_today):
                 for row in opens_today:
                     db.record_application_open_notification(conn, row["company_id"], row["open_date"])
             else:
                 ok = False
+        listed_today = poll_result.get("listed_today") or []
+        if listed_today:
+            if _run.send_listing_day_alerts(listed_today):
+                for row in listed_today:
+                    db.record_listing_day_notification(conn, row["company_id"])
+            else:
+                ok = False
         if not _run.send_gmp_update_alerts(conn):
+            ok = False
+        if not _run.send_watch_digest(conn):
             ok = False
     except Exception:
         log.exception("Unhandled error in gmp_source poll or update-alert cycle")

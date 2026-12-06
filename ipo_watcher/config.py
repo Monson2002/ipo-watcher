@@ -32,3 +32,10 @@ LOG_PATH = _env("IPO_WATCHER_LOG_PATH", "logs/ipo_watcher.log")
 # deployment path, but still worth an env override so it can be
 # re-tuned without a code change.
 GMP_MOVEMENT_THRESHOLD = float(_env("GMP_MOVEMENT_THRESHOLD", "3.0"))
+
+# Signs/verifies the one-click watch/unwatch email links; the Cloudflare
+# Worker that owns the click must have the identical secret value.
+WATCH_LINK_SECRET = _env("WATCH_LINK_SECRET")
+# The deployed Worker's base URL - not a secret, just unknown until the
+# one-time Cloudflare deploy happens.
+WATCH_WORKER_URL = _env("WATCH_WORKER_URL")

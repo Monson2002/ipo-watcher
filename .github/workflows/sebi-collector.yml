@@ -34,6 +34,8 @@ jobs:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           ALERT_FROM: ${{ secrets.ALERT_FROM }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
+          WATCH_LINK_SECRET: ${{ secrets.WATCH_LINK_SECRET }}
+          WATCH_WORKER_URL: ${{ secrets.WATCH_WORKER_URL }}
 
       - name: Show run log
         if: always()

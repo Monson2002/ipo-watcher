@@ -39,3 +39,24 @@ def test_gmp_movement_threshold_reads_real_override(monkeypatch):
     import importlib
     importlib.reload(config)
     assert config.GMP_MOVEMENT_THRESHOLD == 2.5
+
+
+def test_watch_link_secret_defaults_to_empty_string(monkeypatch):
+    monkeypatch.setenv("WATCH_LINK_SECRET", "")
+    import importlib
+    importlib.reload(config)
+    assert config.WATCH_LINK_SECRET == ""
+
+
+def test_watch_link_secret_reads_real_value(monkeypatch):
+    monkeypatch.setenv("WATCH_LINK_SECRET", "test-secret-value")
+    import importlib
+    importlib.reload(config)
+    assert config.WATCH_LINK_SECRET == "test-secret-value"
+
+
+def test_watch_worker_url_defaults_to_empty_string(monkeypatch):
+    monkeypatch.setenv("WATCH_WORKER_URL", "")
+    import importlib
+    importlib.reload(config)
+    assert config.WATCH_WORKER_URL == ""

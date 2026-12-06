@@ -1,6 +1,6 @@
 import datetime
 from unittest.mock import patch
-from ipo_watcher import db, run
+from ipo_watcher import config, db, run
 
 ONE_ROW_LISTING = """
 <table id='sample_1'><tbody>
@@ -455,18 +455,199 @@ def test_send_gmp_update_alerts_includes_closing_today_note_when_close_date_is_t
     conn.close()
 
 
-def test_send_application_open_alerts_forwards_to_notifier_and_returns_true():
-    rows = [{"company_name": "Acme Robotics Ltd", "gmp_pct": 18.4}]
-    with patch("ipo_watcher.run.notifier.send_application_open_alert", return_value=True) as mock_send:
-        ok = run.send_application_open_alerts(rows)
+def test_send_listing_day_alerts_forwards_to_notifier_and_returns_true():
+    rows = [{"company_name": "Acme Robotics Ltd", "gmp_pct": 18.4, "listing_price": 145.5, "listing_gain_percent": 21.3}]
+    with patch("ipo_watcher.run.notifier.send_listing_day_alert", return_value=True) as mock_send:
+        ok = run.send_listing_day_alerts(rows)
     mock_send.assert_called_once_with(rows)
     assert ok is True
 
 
-def test_send_application_open_alerts_forwards_failure():
-    with patch("ipo_watcher.run.notifier.send_application_open_alert", return_value=False):
-        ok = run.send_application_open_alerts([{"company_name": "X", "gmp_pct": 1.0}])
+def test_send_watch_rejected_forwards_to_notifier_and_returns_true():
+    with patch("ipo_watcher.run.notifier.send_watch_rejected_email", return_value=True) as mock_send:
+        ok = run.send_watch_rejected("Acme Robotics Ltd", "it's already listed")
+    mock_send.assert_called_once_with("Acme Robotics Ltd", "it's already listed")
+    assert ok is True
+
+
+def test_send_application_open_alerts_attaches_watch_link_when_not_watching(tmp_path, monkeypatch):
+    monkeypatch.setattr(run.watch_links.config, "WATCH_LINK_SECRET", "test-secret")
+    monkeypatch.setattr(run.watch_links.config, "WATCH_WORKER_URL", "https://example.workers.dev")
+    conn = db.connect(str(tmp_path / "app_open_watch.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    rows = [{"company_id": company_id, "company_name": "Acme Robotics Ltd", "gmp_pct": 18.4, "open_date": "2026-12-05"}]
+    with patch("ipo_watcher.run.notifier.send_application_open_alert", return_value=True) as mock_send:
+        run.send_application_open_alerts(conn, rows)
+    sent_rows = mock_send.call_args[0][0]
+    assert sent_rows[0]["watch_link_text"] == "Watch this IPO"
+    assert "/watch?company_id=" in sent_rows[0]["watch_link_url"]
+    conn.close()
+
+
+def test_send_application_open_alerts_attaches_unwatch_link_when_already_watching(tmp_path, monkeypatch):
+    monkeypatch.setattr(run.watch_links.config, "WATCH_LINK_SECRET", "test-secret")
+    monkeypatch.setattr(run.watch_links.config, "WATCH_WORKER_URL", "https://example.workers.dev")
+    conn = db.connect(str(tmp_path / "app_open_unwatch.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    rows = [{"company_id": company_id, "company_name": "Acme Robotics Ltd", "gmp_pct": 18.4, "open_date": "2026-12-05"}]
+    with patch("ipo_watcher.run.notifier.send_application_open_alert", return_value=True) as mock_send:
+        run.send_application_open_alerts(conn, rows)
+    sent_rows = mock_send.call_args[0][0]
+    assert sent_rows[0]["watch_link_text"] == "Stop watching"
+    assert "/unwatch?company_id=" in sent_rows[0]["watch_link_url"]
+    conn.close()
+
+
+def test_send_watch_digest_sends_for_each_watched_unlisted_company(tmp_path):
+    conn = db.connect(str(tmp_path / "digest1.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.record_gmp_snapshot(conn, company_id, gmp_pct=18.4, close_date="2026-12-10")
+    with patch("ipo_watcher.run.notifier.send_watch_digest_email", return_value=True) as mock_send:
+        ok = run.send_watch_digest(conn)
+    mock_send.assert_called_once()
+    rows = mock_send.call_args[0][0]
+    assert rows[0]["company_name"] == "Acme Robotics Ltd"
+    assert db.has_sent_watch_digest_today(conn, company_id, datetime.datetime.now(config.IST).date().isoformat()) is True
+    conn.close()
+
+
+def test_send_watch_digest_attaches_unwatch_link(tmp_path, monkeypatch):
+    monkeypatch.setattr(run.watch_links.config, "WATCH_LINK_SECRET", "test-secret")
+    monkeypatch.setattr(run.watch_links.config, "WATCH_WORKER_URL", "https://example.workers.dev")
+    conn = db.connect(str(tmp_path / "digest_watch_link.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.record_gmp_snapshot(conn, company_id, gmp_pct=18.4, close_date="2026-12-10")
+    with patch("ipo_watcher.run.notifier.send_watch_digest_email", return_value=True) as mock_send:
+        run.send_watch_digest(conn)
+    rows = mock_send.call_args[0][0]
+    assert rows[0]["watch_link_text"] == "Stop watching"
+    assert "/unwatch?company_id=" in rows[0]["watch_link_url"]
+    conn.close()
+
+
+def test_send_watch_digest_includes_days_to_close(tmp_path, monkeypatch):
+    fixed_today = datetime.date(2026, 12, 6)
+
+    class _FixedDatetime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.datetime.combine(fixed_today, datetime.time(), tzinfo=tz)
+
+    monkeypatch.setattr(run.datetime, "datetime", _FixedDatetime)
+    conn = db.connect(str(tmp_path / "digest_days.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.record_gmp_snapshot(conn, company_id, gmp_pct=18.4, close_date="2026-12-11")
+    with patch("ipo_watcher.run.notifier.send_watch_digest_email", return_value=True) as mock_send:
+        run.send_watch_digest(conn)
+    rows = mock_send.call_args[0][0]
+    assert rows[0]["days_to_close"] == 5
+    conn.close()
+
+
+def test_send_watch_digest_skips_company_with_no_gmp_data_yet(tmp_path):
+    conn = db.connect(str(tmp_path / "digest2.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    with patch("ipo_watcher.run.notifier.send_watch_digest_email", return_value=True) as mock_send:
+        run.send_watch_digest(conn)
+    mock_send.assert_not_called()
+    conn.close()
+
+
+def test_send_watch_digest_skips_once_listed(tmp_path):
+    conn = db.connect(str(tmp_path / "digest3.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.record_gmp_snapshot(conn, company_id, gmp_pct=18.4, is_listed=True)
+    with patch("ipo_watcher.run.notifier.send_watch_digest_email", return_value=True) as mock_send:
+        run.send_watch_digest(conn)
+    mock_send.assert_not_called()
+    conn.close()
+
+
+def test_send_watch_digest_does_not_record_when_send_fails(tmp_path):
+    conn = db.connect(str(tmp_path / "digest4.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.record_gmp_snapshot(conn, company_id, gmp_pct=18.4, close_date="2026-12-10")
+    with patch("ipo_watcher.run.notifier.send_watch_digest_email", return_value=False):
+        ok = run.send_watch_digest(conn)
     assert ok is False
+    assert db.has_sent_watch_digest_today(conn, company_id, datetime.datetime.now(config.IST).date().isoformat()) is False
+    conn.close()
+
+
+def test_send_watch_digest_does_not_resend_same_day(tmp_path):
+    conn = db.connect(str(tmp_path / "digest5.db"))
+    db.init_db(conn)
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.record_gmp_snapshot(conn, company_id, gmp_pct=18.4, close_date="2026-12-10")
+    today = datetime.datetime.now(config.IST).date().isoformat()
+    db.record_watch_digest_notification(conn, company_id, today)
+    with patch("ipo_watcher.run.notifier.send_watch_digest_email", return_value=True) as mock_send:
+        run.send_watch_digest(conn)
+    mock_send.assert_not_called()
+    conn.close()
+
+
+def test_send_pending_alert_attaches_watch_link_for_new_filing(tmp_path, monkeypatch):
+    monkeypatch.setattr(run.watch_links.config, "WATCH_LINK_SECRET", "test-secret")
+    monkeypatch.setattr(run.watch_links.config, "WATCH_WORKER_URL", "https://example.workers.dev")
+    conn = db.connect(str(tmp_path / "filing_watch.db"))
+    db.init_db(conn)
+    db.upsert_filing(
+        conn, company_name="New Co", filing_type="DRHP", filing_date="2026-12-05",
+        document_url="https://x/1.pdf", source_page_url="https://x/1.html",
+    )
+    with patch("ipo_watcher.run.notifier.send_alert", return_value=True) as mock_send:
+        run.send_pending_alert(conn)
+    sent_rows = mock_send.call_args[0][0]
+    assert sent_rows[0]["watch_link_text"] == "Watch this IPO"
+    assert "/watch?company_id=" in sent_rows[0]["watch_link_url"]
+    conn.close()
+
+
+def test_send_gmp_update_alerts_skips_watched_company_entirely(tmp_path):
+    # Watching replaces this threshold alert with the daily digest — a
+    # watched company must never get both (confirmed design decision).
+    conn = db.connect(str(tmp_path / "gmp_update_watch.db"))
+    db.init_db(conn)
+    company_id = _seed_company_with_history(conn, "Acme Robotics Ltd", last_notified_pct=10.0, latest_gmp_pct=16.0)
+    db.add_watch(conn, company_id)
+    with patch("ipo_watcher.run.notifier.send_gmp_update_alert", return_value=True) as mock_send:
+        ok = run.send_gmp_update_alerts(conn)
+    mock_send.assert_not_called()
+    assert ok is True
+    conn.close()
+
+
+def test_send_pending_alert_omits_watch_link_when_worker_not_configured(tmp_path, monkeypatch):
+    monkeypatch.setattr(run.watch_links.config, "WATCH_LINK_SECRET", "")
+    monkeypatch.setattr(run.watch_links.config, "WATCH_WORKER_URL", "")
+    conn = db.connect(str(tmp_path / "filing_no_worker.db"))
+    db.init_db(conn)
+    db.upsert_filing(
+        conn, company_name="New Co", filing_type="DRHP", filing_date="2026-12-05",
+        document_url="https://x/1.pdf", source_page_url="https://x/1.html",
+    )
+    with patch("ipo_watcher.run.notifier.send_alert", return_value=True) as mock_send:
+        run.send_pending_alert(conn)
+    sent_rows = mock_send.call_args[0][0]
+    assert "watch_link_url" not in sent_rows[0]
+    conn.close()
 
 
 def test_send_pending_alert_does_not_mark_notified_on_send_failure(tmp_path):

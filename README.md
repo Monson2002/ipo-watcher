@@ -60,3 +60,27 @@ manually via `workflow_dispatch` in the Actions tab to test without waiting
 for the schedule.
 
 Design/history: `docs/superpowers/specs/2026-10-25-github-actions-deployment-design.md`.
+
+## Watch IPO
+
+Every alert email carries a one-click watch (or unwatch, once already
+watching) link for that IPO. Watching replaces the regular "GMP moved"
+threshold alert with a once-daily digest email that keeps arriving until
+the company's application window closes, plus a one-time email with the
+real listing price (and gain %, once available) the day it lists. Watching
+an already-listed or already-closed company is rejected with an
+explanatory email rather than silently doing nothing.
+
+The one-click link is handled by a small Cloudflare Worker (free tier —
+see the companion plan at
+`docs/superpowers/plans/2026-12-05-watch-ipo-worker.md`), which is separate,
+user-deployed infrastructure, not part of this repo's GitHub Actions setup.
+It dispatches a `repository_dispatch` event that a third workflow,
+`.github/workflows/watch-requests.yml`, picks up and runs through
+`ipo_watcher/watch_handler.py` — sharing the same `ipo-watcher-db-write`
+concurrency group as the two cron workflows above.
+
+Two additional secrets are required once the Worker is deployed:
+`WATCH_LINK_SECRET` (shared between this repo and the Worker, signs/verifies
+the links) and `WATCH_WORKER_URL` (the deployed Worker's base URL). Design:
+`docs/superpowers/specs/2026-12-05-watch-ipo-design.md`.

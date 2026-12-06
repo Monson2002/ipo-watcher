@@ -744,3 +744,53 @@ happened and why*, not the technical detail.
   optional repo secret (same empty-string-means-unset handling as
   everything else), so a value set there actually reaches the
   scheduled runs. Tests: 194 passing.
+
+## 2026-12-05 — Watch IPO: one-click watch/unwatch links, a daily digest, and a listing-day email
+
+- Wanted a "watch this IPO" option on every alert email — not a link to a
+  GitHub Issue I'd have to click a button on, a genuine one-click-in-email
+  experience. Brainstormed the registration mechanism properly: compared a
+  GitHub Issue link, a Cloudflare Worker webhook, and email-reply parsing.
+  Rejected the Issue approach outright for the extra click; picked the
+  Worker despite having to accept a real, non-eliminable risk — email
+  scanners (Outlook Safe Links, Gmail's link proxy, corporate scanners)
+  prefetch every link in an email, so a watch/unwatch click can fire
+  without a human ever seeing it. Decided it's an acceptable risk because
+  it's cheaply reversible (paired unwatch link) and low-stakes (a few
+  unwanted digest emails, nothing destructive).
+- Had it explained to me in plain terms what the Worker actually costs:
+  verified Cloudflare Workers' free tier (100k requests/day, no card
+  required) comfortably covers this project's 1-3 requests/day. Genuinely
+  free, not "free until it isn't."
+- Decided watching *replaces* the existing "GMP moved ≥3pp" alert, not adds
+  to it — a watched company gets exactly one email per day (the digest)
+  instead of both.
+- Two things came up in design review that I had to decide directly rather
+  than let get guessed: (1) watching an already-listed or already-closed
+  company isn't a silent no-op — it sends back an explanatory rejection
+  email and never creates a watch row; (2) the listing-day email doesn't
+  send a placeholder "not available yet" message — it just keeps quietly
+  retrying every poll until IPO Guru actually populates a real listing
+  price, then sends once with real numbers.
+- Built it as a 9-task TDD plan, executed inline in this session: three new
+  DB tables (`watched_companies`, `watch_digest_notifications`,
+  `listing_day_notifications`) plus two new `gmp_snapshots` columns
+  (`listing_price`/`listing_gain_percent`, via the same `_ensure_column`
+  migration pattern the `open_date` column needed back in November);
+  `watch_links.py` for HMAC-signed watch/unwatch URLs; watch/unwatch links
+  wired into all three existing alert emails; three new notifier email
+  builders (listing-day, watch-digest, watch-rejected); `run.py`'s
+  `send_watch_digest`/`send_listing_day_alerts`/`send_watch_rejected`;
+  `gmp_source.main()` wiring for the new `listed_today` detection; and
+  `watch_handler.py` plus a third GitHub Actions workflow
+  (`watch-requests.yml`) that the Cloudflare Worker's click ultimately
+  triggers via `repository_dispatch`, sharing the same
+  `ipo-watcher-db-write` concurrency group as the two cron workflows.
+  Caught and fixed a couple of plan gaps along the way (a test fixture
+  with a non-existent company id that hit a FK constraint; two
+  pre-existing tests written against the old single-arg
+  `send_application_open_alerts` signature). Tests: 254 passing.
+- The Cloudflare Worker itself is a separate plan
+  (`docs/superpowers/plans/2026-12-05-watch-ipo-worker.md`) — it's
+  infrastructure I deploy myself (Cloudflare account, `wrangler`), not
+  something that lives in this repo's GitHub Actions setup.

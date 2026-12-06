@@ -46,7 +46,10 @@ def test_collector_workflow_secret_names_match_config():
     wf = _load("sebi-collector.yml")
     step = _find_step(wf, lambda s: "ipo_watcher.run" in s.get("run", ""))
     env = step.get("env", {})
-    assert set(env.keys()) == {"RESEND_API_KEY", "ALERT_FROM", "ALERT_TO"}
+    assert set(env.keys()) == {
+        "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO",
+        "WATCH_LINK_SECRET", "WATCH_WORKER_URL",
+    }
     for value in env.values():
         assert value.startswith("${{ secrets.")
 
@@ -87,7 +90,7 @@ def test_poller_workflow_secret_names_match_config():
     env = step.get("env", {})
     assert set(env.keys()) == {
         "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO", "IPO_GURU_API_KEY",
-        "GMP_MOVEMENT_THRESHOLD",
+        "GMP_MOVEMENT_THRESHOLD", "WATCH_LINK_SECRET", "WATCH_WORKER_URL",
     }
     for value in env.values():
         assert value.startswith("${{ secrets.")
@@ -142,5 +145,30 @@ def test_collector_workflow_commits_database_even_after_a_prior_step_fails():
 
 def test_poller_workflow_commits_database_even_after_a_prior_step_fails():
     wf = _load("gmp-poller.yml")
+    step = _find_step(wf, lambda s: "Commit and push" in s.get("name", ""))
+    assert step.get("if") == "always()"
+
+
+def test_watch_requests_workflow_triggers_on_repository_dispatch():
+    wf = _load("watch-requests.yml")
+    assert set(wf["on"]["repository_dispatch"]["types"]) == {"watch-ipo", "unwatch-ipo"}
+
+
+def test_watch_requests_workflow_shares_db_write_concurrency_group():
+    wf = _load("watch-requests.yml")
+    assert wf["concurrency"]["group"] == "ipo-watcher-db-write"
+    assert wf["concurrency"]["queue"] == "max"
+    assert wf["concurrency"]["cancel-in-progress"] is False
+
+
+def test_watch_requests_workflow_runs_watch_handler_with_event_args():
+    wf = _load("watch-requests.yml")
+    step = _find_step(wf, lambda s: "ipo_watcher.watch_handler" in s.get("run", ""))
+    assert "github.event.action" in step["run"]
+    assert "github.event.client_payload.company_id" in step["run"]
+
+
+def test_watch_requests_workflow_commits_database_even_after_a_prior_step_fails():
+    wf = _load("watch-requests.yml")
     step = _find_step(wf, lambda s: "Commit and push" in s.get("name", ""))
     assert step.get("if") == "always()"

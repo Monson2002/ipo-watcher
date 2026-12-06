@@ -356,3 +356,99 @@ def test_get_filing_notified_company_ids_excludes_unnotified_filings(conn):
         document_url="https://x/1.pdf", source_page_url="https://x/1.html",
     )
     assert db.get_filing_notified_company_ids(conn) == []
+
+
+def test_add_watch_then_is_watching(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    assert db.is_watching(conn, company_id) is False
+    db.add_watch(conn, company_id)
+    assert db.is_watching(conn, company_id) is True
+
+
+def test_add_watch_is_idempotent(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.add_watch(conn, company_id)  # must not raise
+    count = conn.execute(
+        "SELECT COUNT(*) AS n FROM watched_companies WHERE company_id = ?", (company_id,)
+    ).fetchone()["n"]
+    assert count == 1
+
+
+def test_remove_watch_then_is_watching_false(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.remove_watch(conn, company_id)
+    assert db.is_watching(conn, company_id) is False
+
+
+def test_remove_watch_on_never_watched_company_is_a_no_op(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.remove_watch(conn, company_id)  # must not raise
+    assert db.is_watching(conn, company_id) is False
+
+
+def test_get_watched_company_ids_returns_only_watched(conn):
+    watched_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    unwatched_id, _ = db._get_or_create_company(conn, "Gaurik Fashions Limited")
+    db.add_watch(conn, watched_id)
+    assert db.get_watched_company_ids(conn) == [watched_id]
+    assert unwatched_id not in db.get_watched_company_ids(conn)
+
+
+def test_watch_digest_notification_round_trip(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    assert db.has_sent_watch_digest_today(conn, company_id, "2026-12-05") is False
+    db.record_watch_digest_notification(conn, company_id, "2026-12-05")
+    assert db.has_sent_watch_digest_today(conn, company_id, "2026-12-05") is True
+    assert db.has_sent_watch_digest_today(conn, company_id, "2026-12-06") is False
+
+
+def test_listing_day_notification_round_trip(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    assert db.has_notified_listing_day(conn, company_id) is False
+    db.record_listing_day_notification(conn, company_id)
+    assert db.has_notified_listing_day(conn, company_id) is True
+
+
+def test_record_gmp_snapshot_stores_listing_price_and_gain(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.record_gmp_snapshot(
+        conn, company_id, gmp_pct=18.4, is_listed=True,
+        listing_price=145.5, listing_gain_percent=21.3,
+    )
+    row = conn.execute(
+        "SELECT listing_price, listing_gain_percent FROM gmp_snapshots WHERE company_id = ?",
+        (company_id,),
+    ).fetchone()
+    assert row["listing_price"] == 145.5
+    assert row["listing_gain_percent"] == 21.3
+
+
+def test_init_db_adds_listing_columns_to_pre_existing_gmp_snapshots_table():
+    conn = db.connect(":memory:")
+    conn.execute("""
+        CREATE TABLE companies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            first_seen_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE gmp_snapshots (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_id  INTEGER NOT NULL REFERENCES companies(id),
+            gmp_rupees  REAL,
+            gmp_pct     REAL NOT NULL,
+            close_date  TEXT,
+            is_listed   INTEGER,
+            open_date   TEXT,
+            polled_at   TEXT NOT NULL
+        )
+    """)
+    conn.commit()
+    db.init_db(conn)
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(gmp_snapshots)")}
+    assert "listing_price" in cols
+    assert "listing_gain_percent" in cols
+    conn.close()

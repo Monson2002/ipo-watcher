@@ -59,6 +59,28 @@ CREATE TABLE IF NOT EXISTS application_open_notifications (
 );
 
 CREATE INDEX IF NOT EXISTS idx_application_open_notifications_company ON application_open_notifications(company_id);
+
+CREATE TABLE IF NOT EXISTS watched_companies (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    watched_at  TEXT NOT NULL,
+    UNIQUE(company_id)
+);
+
+CREATE TABLE IF NOT EXISTS watch_digest_notifications (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    digest_date TEXT NOT NULL,
+    notified_at TEXT NOT NULL,
+    UNIQUE(company_id, digest_date)
+);
+
+CREATE TABLE IF NOT EXISTS listing_day_notifications (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    notified_at TEXT NOT NULL,
+    UNIQUE(company_id)
+);
 """
 
 
@@ -76,6 +98,8 @@ def init_db(conn):
     # already-deployed DB — confirmed live 2026-11-22, the real DB was
     # missing open_date and every poll would crash on the first INSERT.
     _ensure_column(conn, "gmp_snapshots", "open_date", "TEXT")
+    _ensure_column(conn, "gmp_snapshots", "listing_price", "REAL")
+    _ensure_column(conn, "gmp_snapshots", "listing_gain_percent", "REAL")
     conn.commit()
 
 
@@ -164,12 +188,13 @@ def set_pdf_info(conn, filing_id, pdf_path, pdf_sha256):
 
 def record_gmp_snapshot(
     conn, company_id, gmp_pct, gmp_rupees=None, close_date=None, is_listed=None,
-    open_date=None,
+    open_date=None, listing_price=None, listing_gain_percent=None,
 ):
     conn.execute(
         """INSERT INTO gmp_snapshots
-           (company_id, gmp_rupees, gmp_pct, close_date, is_listed, open_date, polled_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+           (company_id, gmp_rupees, gmp_pct, close_date, is_listed, open_date,
+            listing_price, listing_gain_percent, polled_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             company_id,
             gmp_rupees,
@@ -177,6 +202,8 @@ def record_gmp_snapshot(
             close_date,
             None if is_listed is None else int(is_listed),
             open_date,
+            listing_price,
+            listing_gain_percent,
             _now_iso(),
         ),
     )
@@ -255,3 +282,58 @@ def get_filing_notified_company_ids(conn):
             "SELECT DISTINCT company_id FROM filings WHERE notified_at IS NOT NULL"
         )
     ]
+
+
+def add_watch(conn, company_id):
+    conn.execute(
+        "INSERT OR IGNORE INTO watched_companies (company_id, watched_at) VALUES (?, ?)",
+        (company_id, _now_iso()),
+    )
+    conn.commit()
+
+
+def remove_watch(conn, company_id):
+    conn.execute("DELETE FROM watched_companies WHERE company_id = ?", (company_id,))
+    conn.commit()
+
+
+def is_watching(conn, company_id):
+    row = conn.execute(
+        "SELECT 1 FROM watched_companies WHERE company_id = ? LIMIT 1", (company_id,)
+    ).fetchone()
+    return row is not None
+
+
+def get_watched_company_ids(conn):
+    return [row["company_id"] for row in conn.execute("SELECT company_id FROM watched_companies")]
+
+
+def has_sent_watch_digest_today(conn, company_id, digest_date):
+    row = conn.execute(
+        "SELECT 1 FROM watch_digest_notifications WHERE company_id = ? AND digest_date = ? LIMIT 1",
+        (company_id, digest_date),
+    ).fetchone()
+    return row is not None
+
+
+def record_watch_digest_notification(conn, company_id, digest_date):
+    conn.execute(
+        "INSERT OR IGNORE INTO watch_digest_notifications (company_id, digest_date, notified_at) VALUES (?, ?, ?)",
+        (company_id, digest_date, _now_iso()),
+    )
+    conn.commit()
+
+
+def has_notified_listing_day(conn, company_id):
+    row = conn.execute(
+        "SELECT 1 FROM listing_day_notifications WHERE company_id = ? LIMIT 1", (company_id,)
+    ).fetchone()
+    return row is not None
+
+
+def record_listing_day_notification(conn, company_id):
+    conn.execute(
+        "INSERT OR IGNORE INTO listing_day_notifications (company_id, notified_at) VALUES (?, ?)",
+        (company_id, _now_iso()),
+    )
+    conn.commit()

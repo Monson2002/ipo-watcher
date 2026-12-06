@@ -219,6 +219,35 @@ def test_parse_gmp_listing_defaults_open_date_to_none_when_absent():
     assert rows[0].open_date is None
 
 
+def test_parse_gmp_listing_reads_listing_price_and_gain():
+    response = _envelope([
+        {
+            "name": "Acme Robotics Ltd",
+            "gmp": {"percentage": "5.07", "price": "7.5"},
+            "listing_price": "145.5",
+            "listing_gain_percent": "21.3",
+        }
+    ])
+    rows = parse_gmp_listing(response)
+    assert rows[0].listing_price == 145.5
+    assert rows[0].listing_gain_percent == 21.3
+
+
+def test_parse_gmp_listing_defaults_listing_fields_to_none_when_absent():
+    response = _envelope([{"name": "Upcoming Co Ltd", "gmp": {"percentage": "5.0"}}])
+    rows = parse_gmp_listing(response)
+    assert rows[0].listing_price is None
+    assert rows[0].listing_gain_percent is None
+
+
+def test_parse_gmp_listing_treats_malformed_listing_fields_as_none():
+    response = _envelope([
+        {"name": "Bad Co Ltd", "gmp": {"percentage": "5.0"}, "listing_price": "not-a-number"},
+    ])
+    rows = parse_gmp_listing(response)
+    assert rows[0].listing_price is None
+
+
 def test_match_company_exact_match(conn):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
     assert match_company(conn, "Acme Robotics Ltd") == company_id
@@ -317,7 +346,7 @@ def test_poll_gmp_snapshots_all_matched(conn):
     with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=fake_json):
         result = poll_gmp_snapshots(conn)
     assert result == {
-        "matched": 1, "unmatched": 0, "skipped_errors": 0, "failed": False, "opens_today": [],
+        "matched": 1, "unmatched": 0, "skipped_errors": 0, "failed": False, "opens_today": [], "listed_today": [],
     }
     assert db.get_latest_gmp_pct(conn, company_id) == 5.07
 
@@ -334,7 +363,7 @@ def test_poll_gmp_snapshots_partial_match(conn):
     with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=fake_json):
         result = poll_gmp_snapshots(conn)
     assert result == {
-        "matched": 1, "unmatched": 1, "skipped_errors": 0, "failed": False, "opens_today": [],
+        "matched": 1, "unmatched": 1, "skipped_errors": 0, "failed": False, "opens_today": [], "listed_today": [],
     }
     assert conn.execute("SELECT COUNT(*) AS n FROM gmp_snapshots").fetchone()["n"] == 1
 
@@ -368,7 +397,7 @@ def test_poll_gmp_snapshots_counts_skipped_errors_for_malformed_rows(conn):
     with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=fake_json):
         result = poll_gmp_snapshots(conn)
     assert result == {
-        "matched": 1, "unmatched": 0, "skipped_errors": 2, "failed": False, "opens_today": [],
+        "matched": 1, "unmatched": 0, "skipped_errors": 2, "failed": False, "opens_today": [], "listed_today": [],
     }
 
 
@@ -497,6 +526,93 @@ def test_poll_gmp_snapshots_does_not_flag_company_opening_a_different_day(conn, 
     assert result["opens_today"] == []
 
 
+def test_poll_gmp_snapshots_flags_listed_today_for_watched_company_with_price(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    fake_json = {
+        "success": True,
+        "data": [{
+            "name": "Acme Robotics Ltd", "gmp": {"percentage": "18.4"},
+            "is_listed": True, "listing_price": "145.5", "listing_gain_percent": "21.3",
+        }],
+    }
+    with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=fake_json):
+        result = poll_gmp_snapshots(conn)
+    assert result["listed_today"] == [{
+        "company_id": company_id, "company_name": "Acme Robotics Ltd",
+        "gmp_pct": 18.4, "listing_price": 145.5, "listing_gain_percent": 21.3,
+    }]
+
+
+def test_poll_gmp_snapshots_does_not_flag_unwatched_company_as_listed_today(conn):
+    db._get_or_create_company(conn, "Acme Robotics Ltd")  # not watched
+    fake_json = {
+        "success": True,
+        "data": [{
+            "name": "Acme Robotics Ltd", "gmp": {"percentage": "18.4"},
+            "is_listed": True, "listing_price": "145.5",
+        }],
+    }
+    with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=fake_json):
+        result = poll_gmp_snapshots(conn)
+    assert result["listed_today"] == []
+
+
+def test_poll_gmp_snapshots_waits_for_listing_price_before_flagging(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    is_listed_no_price = {
+        "success": True,
+        "data": [{"name": "Acme Robotics Ltd", "gmp": {"percentage": "18.4"}, "is_listed": True}],
+    }
+    with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=is_listed_no_price):
+        first_result = poll_gmp_snapshots(conn)
+    assert first_result["listed_today"] == []
+
+    is_listed_with_price = {
+        "success": True,
+        "data": [{
+            "name": "Acme Robotics Ltd", "gmp": {"percentage": "18.4"},
+            "is_listed": True, "listing_price": "145.5",
+        }],
+    }
+    with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=is_listed_with_price):
+        second_result = poll_gmp_snapshots(conn)
+    assert len(second_result["listed_today"]) == 1
+    assert second_result["listed_today"][0]["company_id"] == company_id
+
+
+def test_poll_gmp_snapshots_does_not_reflag_once_listing_day_notified(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    db.record_listing_day_notification(conn, company_id)
+    fake_json = {
+        "success": True,
+        "data": [{
+            "name": "Acme Robotics Ltd", "gmp": {"percentage": "18.4"},
+            "is_listed": True, "listing_price": "145.5",
+        }],
+    }
+    with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=fake_json):
+        result = poll_gmp_snapshots(conn)
+    assert result["listed_today"] == []
+
+
+def test_poll_gmp_snapshots_does_not_duplicate_listed_today_for_two_entries_in_one_response(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, company_id)
+    fake_json = {
+        "success": True,
+        "data": [
+            {"name": "Acme Robotics Ltd", "gmp": {"percentage": "18.0"}, "is_listed": True, "listing_price": "145.0"},
+            {"name": "Acme Robotics Ltd", "gmp": {"percentage": "18.4"}, "is_listed": True, "listing_price": "145.5"},
+        ],
+    }
+    with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=fake_json):
+        result = poll_gmp_snapshots(conn)
+    assert len(result["listed_today"]) == 1
+
+
 def test_poll_gmp_snapshots_skips_cleanly_when_api_key_missing(conn, monkeypatch):
     monkeypatch.setattr("ipo_watcher.gmp_source.config.IPO_GURU_API_KEY", "")
     db._get_or_create_company(conn, "Acme Robotics Ltd")
@@ -504,7 +620,7 @@ def test_poll_gmp_snapshots_skips_cleanly_when_api_key_missing(conn, monkeypatch
         result = poll_gmp_snapshots(conn)
     mock_get.assert_not_called()
     assert result == {
-        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [],
+        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [], "listed_today": [],
     }
 
 
@@ -516,7 +632,7 @@ def test_poll_gmp_snapshots_aborts_cleanly_on_http_error(conn):
     ):
         result = poll_gmp_snapshots(conn)
     assert result == {
-        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [],
+        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [], "listed_today": [],
     }
     assert conn.execute("SELECT COUNT(*) AS n FROM gmp_snapshots").fetchone()["n"] == 0
 
@@ -526,7 +642,7 @@ def test_poll_gmp_snapshots_does_not_crash_on_non_dict_response(conn):
     with patch("ipo_watcher.gmp_source.fetch_gmp_listing", return_value=["not", "a", "dict"]):
         result = poll_gmp_snapshots(conn)
     assert result == {
-        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": False, "opens_today": [],
+        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": False, "opens_today": [], "listed_today": [],
     }
 
 
@@ -538,7 +654,7 @@ def test_poll_gmp_snapshots_aborts_cleanly_on_network_error(conn):
     ):
         result = poll_gmp_snapshots(conn)
     assert result == {
-        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [],
+        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [], "listed_today": [],
     }
     assert conn.execute("SELECT COUNT(*) AS n FROM gmp_snapshots").fetchone()["n"] == 0
 
@@ -584,9 +700,12 @@ def test_main_sends_application_open_alert_when_poll_reports_opens_today(tmp_pat
     }
     with patch("ipo_watcher.gmp_source.poll_gmp_snapshots", return_value=poll_result), \
          patch("ipo_watcher.run.send_application_open_alerts", return_value=True) as mock_open_send, \
-         patch("ipo_watcher.run.send_gmp_update_alerts", return_value=True):
+         patch("ipo_watcher.run.send_gmp_update_alerts", return_value=True), \
+         patch("ipo_watcher.run.send_watch_digest", return_value=True):
         ok = gmp_source.main()
-    mock_open_send.assert_called_once_with(poll_result["opens_today"])
+    call_args = mock_open_send.call_args[0]
+    assert len(call_args) == 2
+    assert call_args[1] == poll_result["opens_today"]
     assert ok is True
 
     verify_conn = db.connect(db_path)
@@ -625,10 +744,72 @@ def test_main_does_not_record_application_open_notification_when_send_fails(tmp_
     verify_conn.close()
 
 
+def test_main_calls_send_application_open_alerts_with_conn(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "main_conn.db")
+    monkeypatch.setattr(gmp_source.config, "DB_PATH", db_path)
+    setup_conn = db.connect(db_path)
+    db.init_db(setup_conn)
+    company_id, _ = db._get_or_create_company(setup_conn, "Acme Robotics Ltd")
+    setup_conn.close()
+    poll_result = {
+        "matched": 1, "unmatched": 0, "skipped_errors": 0, "failed": False,
+        "opens_today": [{"company_id": company_id, "company_name": "Acme Robotics Ltd", "gmp_pct": 18.4, "open_date": "2026-12-05"}],
+        "listed_today": [],
+    }
+    with patch("ipo_watcher.gmp_source.poll_gmp_snapshots", return_value=poll_result), \
+         patch("ipo_watcher.run.send_application_open_alerts", return_value=True) as mock_open_send, \
+         patch("ipo_watcher.run.send_gmp_update_alerts", return_value=True), \
+         patch("ipo_watcher.run.send_watch_digest", return_value=True):
+        gmp_source.main()
+    args = mock_open_send.call_args[0]
+    assert len(args) == 2  # (conn, rows) — not just (rows,)
+
+
+def test_main_sends_listing_day_alert_and_records_notification(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "main_listed.db")
+    monkeypatch.setattr(gmp_source.config, "DB_PATH", db_path)
+    setup_conn = db.connect(db_path)
+    db.init_db(setup_conn)
+    company_id, _ = db._get_or_create_company(setup_conn, "Acme Robotics Ltd")
+    setup_conn.close()
+
+    poll_result = {
+        "matched": 1, "unmatched": 0, "skipped_errors": 0, "failed": False,
+        "opens_today": [],
+        "listed_today": [{
+            "company_id": company_id, "company_name": "Acme Robotics Ltd",
+            "gmp_pct": 18.4, "listing_price": 145.5, "listing_gain_percent": 21.3,
+        }],
+    }
+    with patch("ipo_watcher.gmp_source.poll_gmp_snapshots", return_value=poll_result), \
+         patch("ipo_watcher.run.send_listing_day_alerts", return_value=True) as mock_listed_send, \
+         patch("ipo_watcher.run.send_gmp_update_alerts", return_value=True), \
+         patch("ipo_watcher.run.send_watch_digest", return_value=True):
+        ok = gmp_source.main()
+    mock_listed_send.assert_called_once_with(poll_result["listed_today"])
+    assert ok is True
+    verify_conn = db.connect(db_path)
+    assert db.has_notified_listing_day(verify_conn, company_id) is True
+    verify_conn.close()
+
+
+def test_main_calls_send_watch_digest(tmp_path, monkeypatch):
+    monkeypatch.setattr(gmp_source.config, "DB_PATH", str(tmp_path / "main_digest.db"))
+    poll_result = {
+        "matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": False,
+        "opens_today": [], "listed_today": [],
+    }
+    with patch("ipo_watcher.gmp_source.poll_gmp_snapshots", return_value=poll_result), \
+         patch("ipo_watcher.run.send_gmp_update_alerts", return_value=True), \
+         patch("ipo_watcher.run.send_watch_digest", return_value=True) as mock_digest:
+        gmp_source.main()
+    mock_digest.assert_called_once()
+
+
 def test_main_does_not_call_application_open_alerts_when_nothing_opened_today(tmp_path, monkeypatch):
     monkeypatch.setattr(gmp_source.config, "DB_PATH", str(tmp_path / "main_no_opens.db"))
     poll_result = {
-        "matched": 1, "unmatched": 0, "skipped_errors": 0, "failed": False, "opens_today": [],
+        "matched": 1, "unmatched": 0, "skipped_errors": 0, "failed": False, "opens_today": [], "listed_today": [],
     }
     with patch("ipo_watcher.gmp_source.poll_gmp_snapshots", return_value=poll_result), \
          patch("ipo_watcher.run.send_application_open_alerts") as mock_open_send, \
