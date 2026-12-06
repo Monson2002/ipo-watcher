@@ -24,3 +24,5 @@ __pycache__/
 research/ipo-scoring-validation/data/
 **/.ipynb_checkpoints/
 .superpowers/
+worker/.wrangler/
+worker/node_modules/
