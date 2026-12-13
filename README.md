@@ -57,8 +57,12 @@ database before building it).
 This project runs on two scheduled GitHub Actions workflows —
 `.github/workflows/sebi-collector.yml` and `.github/workflows/gmp-poller.yml`
 — not a manually-installed cron job. Both workflows share one concurrency
-group (`ipo-watcher-db-write`) — a safety net against racing D1 writes,
-though D1 already serializes concurrent writes on its own.
+group (`ipo-watcher-db-write`), still load-bearing even with D1: D1
+serializes individual SQL statements, but each statement is its own HTTP
+call with no transaction across them, so the check-then-send-then-record
+sequences this project relies on to avoid duplicate emails are not atomic
+on their own — the concurrency group is what prevents two overlapping runs
+from both passing the same check and both sending.
 
 - **SEBI collector** — runs Mon/Wed/Fri at 9:00 AM IST (`30 3 * * 1,3,5` UTC
   in the workflow file), with `--skip-pdf-download` (ephemeral runners can't

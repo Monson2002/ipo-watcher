@@ -467,6 +467,24 @@ def test_connect_returns_sqlite_connection_when_cloudflare_config_unset(tmp_path
     monkeypatch.setattr(db.config, "CLOUDFLARE_ACCOUNT_ID", "")
     monkeypatch.setattr(db.config, "CLOUDFLARE_D1_DATABASE_ID", "")
     monkeypatch.setattr(db.config, "CLOUDFLARE_API_TOKEN", "")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     conn = db.connect(str(tmp_path / "test.db"))
     assert isinstance(conn, sqlite3.Connection)
     conn.close()
+
+
+def test_connect_raises_when_cloudflare_config_is_partial(monkeypatch):
+    monkeypatch.setattr(db.config, "CLOUDFLARE_ACCOUNT_ID", "acct")
+    monkeypatch.setattr(db.config, "CLOUDFLARE_D1_DATABASE_ID", "")
+    monkeypatch.setattr(db.config, "CLOUDFLARE_API_TOKEN", "tok")
+    with pytest.raises(RuntimeError):
+        db.connect("ignored/path.db")
+
+
+def test_connect_raises_in_github_actions_without_cloudflare_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(db.config, "CLOUDFLARE_ACCOUNT_ID", "")
+    monkeypatch.setattr(db.config, "CLOUDFLARE_D1_DATABASE_ID", "")
+    monkeypatch.setattr(db.config, "CLOUDFLARE_API_TOKEN", "")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    with pytest.raises(RuntimeError):
+        db.connect(str(tmp_path / "test.db"))

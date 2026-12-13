@@ -1,4 +1,5 @@
 # ipo_watcher/db.py
+import os
 import sqlite3
 import hashlib
 import datetime
@@ -85,9 +86,20 @@ CREATE TABLE IF NOT EXISTS listing_day_notifications (
 
 
 def connect(db_path):
-    if config.CLOUDFLARE_ACCOUNT_ID and config.CLOUDFLARE_D1_DATABASE_ID and config.CLOUDFLARE_API_TOKEN:
-        return d1_connection.D1Connection(
-            config.CLOUDFLARE_ACCOUNT_ID, config.CLOUDFLARE_D1_DATABASE_ID, config.CLOUDFLARE_API_TOKEN,
+    cloudflare_vars = (config.CLOUDFLARE_ACCOUNT_ID, config.CLOUDFLARE_D1_DATABASE_ID, config.CLOUDFLARE_API_TOKEN)
+    if any(cloudflare_vars) and not all(cloudflare_vars):
+        raise RuntimeError(
+            "Partial Cloudflare D1 configuration: CLOUDFLARE_ACCOUNT_ID, "
+            "CLOUDFLARE_D1_DATABASE_ID, and CLOUDFLARE_API_TOKEN must all be "
+            "set together, or all left unset."
+        )
+    if all(cloudflare_vars):
+        return d1_connection.D1Connection(*cloudflare_vars)
+    if os.environ.get("GITHUB_ACTIONS"):
+        raise RuntimeError(
+            "Running in GitHub Actions but Cloudflare D1 is not configured - "
+            "refusing to silently fall back to a throwaway local sqlite file "
+            "in production."
         )
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row

@@ -25,3 +25,4 @@ research/ipo-scoring-validation/data/
 .superpowers/
 worker/.wrangler/
 worker/node_modules/
+.wrangler/

@@ -17,9 +17,9 @@ def _find_step(workflow, predicate):
     raise AssertionError(f"no matching step found in {workflow.get('name')}")
 
 
-def test_collector_workflow_schedule_is_disabled_during_migration_freeze():
+def test_collector_workflow_is_valid_yaml_with_expected_schedule():
     wf = _load("sebi-collector.yml")
-    assert "schedule" not in wf["on"]
+    assert wf["on"]["schedule"] == [{"cron": "30 3 * * 1,3,5"}]
     assert "workflow_dispatch" in wf["on"]
 
 
@@ -55,9 +55,14 @@ def test_collector_workflow_secret_names_match_config():
         assert value.startswith("${{ secrets.")
 
 
-def test_poller_workflow_schedule_is_disabled_during_migration_freeze():
+def test_poller_workflow_is_valid_yaml_with_expected_schedule():
     wf = _load("gmp-poller.yml")
-    assert "schedule" not in wf["on"]
+    expected_crons = [
+        "30 3 * * 1-5", "15 4 * * 1-5", "1 5 * * 1-5", "45 5 * * 1-5",
+        "30 6 * * 1-5", "15 7 * * 1-5", "1 8 * * 1-5", "45 8 * * 1-5",
+        "30 9 * * 1-5", "15 10 * * 1-5",
+    ]
+    assert [c["cron"] for c in wf["on"]["schedule"]] == expected_crons
     assert "workflow_dispatch" in wf["on"]
 
 
