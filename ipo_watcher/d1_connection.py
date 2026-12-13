@@ -57,3 +57,6 @@ class D1Connection:
 
     def commit(self):
         pass
+
+    def close(self):
+        pass

@@ -85,6 +85,17 @@ def test_commit_is_a_noop():
     mock_post.assert_not_called()
 
 
+def test_close_is_a_noop():
+    # run.py/gmp_source.py/watch_handler.py all call conn.close() in a
+    # finally block, matching sqlite3.Connection's interface - D1Connection
+    # holds no persistent resource (each call is its own HTTP request), so
+    # this just needs to exist and not raise.
+    conn = D1Connection("acct", "db", "token")
+    with patch("ipo_watcher.d1_connection.requests.post") as mock_post:
+        conn.close()
+    mock_post.assert_not_called()
+
+
 def test_execute_raises_d1error_on_success_false():
     conn = D1Connection("acct", "db", "token")
     response_json = {"success": False, "errors": [{"code": 7500, "message": "FOREIGN KEY constraint failed"}], "result": None}
