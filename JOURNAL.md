@@ -794,3 +794,61 @@ happened and why*, not the technical detail.
   (`docs/superpowers/plans/2026-12-05-watch-ipo-worker.md`) — it's
   infrastructure I deploy myself (Cloudflare account, `wrangler`), not
   something that lives in this repo's GitHub Actions setup.
+
+## 2026-12-13 — stopped tracking the database in git, moved to Cloudflare D1
+
+- Got tired of having to `git pull` after every scheduled run just to see
+  fresh data, and realized a binary SQLite file getting committed from
+  three different workflows was never good git hygiene to begin with —
+  asked for alternatives.
+- Brainstormed three real options: Turso (libSQL), Cloudflare D1, and
+  keeping SQLite but swapping git for R2/S3 blob storage. Dropped the
+  blob-storage idea outright — it doesn't actually remove the
+  coordination problem, just relocates it (still download-before-write,
+  upload-after, same two-workflows-racing risk). Picked D1 over Turso to
+  stay inside the one Cloudflare account already used for the Watch IPO
+  Worker, rather than adding a third-party vendor.
+- Before committing to the design, ran a real spike against a live D1
+  database (not a guess): confirmed multi-statement SQL in one call
+  works (so the schema's `executescript()` call needs zero changes),
+  `PRAGMA table_info` returns the identical shape sqlite3's driver does,
+  real JSON numbers work as bound params despite the API's own docs
+  saying params are "array of string," and an ordinary multi-column
+  `SELECT` comes back as dict-keyed rows just like `PRAGMA` did. That's
+  what let the whole adapter (`d1_connection.py`) be a true drop-in —
+  `db.py`'s ~25 functions and every caller stay completely unchanged.
+  Took a few wrong turns getting the spike running at all: wrangler's
+  npx cache needed clearing, and it turned out my Cloudflare dashboard
+  browser session and my `wrangler` CLI login were two separate accounts
+  under the same identity, which I only found by comparing account IDs
+  directly rather than assuming the one the browser defaulted to was the
+  right one.
+- Decided on a builder check before implementing — a fresh reviewer read
+  the design doc and found one load-bearing gap I'd missed: the doc
+  never explicitly confirmed D1 returns a *plain* multi-row `SELECT` in
+  the same shape as `PRAGMA table_info`, only that one pragma call.
+  Turned out my own spike's Test D had already proven this (it was a
+  plain `SELECT * FROM spike_test`), I'd just failed to call it out
+  clearly enough in the doc for someone reading it cold. Also caught
+  that `requests` was already a direct dependency (used in four other
+  modules), so "no new dependencies" held without needing to ask.
+- The one real open decision: since the existing data keeps growing on
+  every cron run between "design approved" and "migration actually
+  done," shipping the D1 code before the one-time import finishes risks
+  a scheduled run silently forking onto a fresh, empty D1 database.
+  Chose freeze-then-cutover: disable the two cron schedules first (keep
+  `workflow_dispatch` for manual testing), do the data migration, then
+  re-enable — over doing the import first and merging everything in one
+  step, since a short gap with zero automated runs felt safer than
+  relying on getting the timing of a single combined step exactly right.
+- Implementation: `d1_connection.py`'s `D1Connection`/`D1Cursor` pair,
+  three new Cloudflare config vars, the freeze (commented out, not
+  deleted, so re-enabling later is an uncomment, not a retype), removing
+  the "commit the db back" step from all three workflows and wiring in
+  the three new secrets instead, and untracking `data/ipo_watcher.db`
+  from git (kept on disk as a local backup, just no longer in the index).
+  Surfaced along the way: three pre-existing, unrelated test failures in
+  `test_run.py`'s watch-digest tests, caused by a hardcoded
+  `close_date="2026-12-10"` literal that real wall-clock time has now
+  passed — confirmed via `git stash` that they fail identically at the
+  base commit, so left alone as out of scope for this change.

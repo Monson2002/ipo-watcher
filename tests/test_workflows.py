@@ -17,9 +17,9 @@ def _find_step(workflow, predicate):
     raise AssertionError(f"no matching step found in {workflow.get('name')}")
 
 
-def test_collector_workflow_is_valid_yaml_with_expected_schedule():
+def test_collector_workflow_schedule_is_disabled_during_migration_freeze():
     wf = _load("sebi-collector.yml")
-    assert wf["on"]["schedule"] == [{"cron": "30 3 * * 1,3,5"}]
+    assert "schedule" not in wf["on"]
     assert "workflow_dispatch" in wf["on"]
 
 
@@ -49,19 +49,15 @@ def test_collector_workflow_secret_names_match_config():
     assert set(env.keys()) == {
         "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO",
         "WATCH_LINK_SECRET", "WATCH_WORKER_URL",
+        "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID", "CLOUDFLARE_API_TOKEN",
     }
     for value in env.values():
         assert value.startswith("${{ secrets.")
 
 
-def test_poller_workflow_is_valid_yaml_with_expected_schedule():
+def test_poller_workflow_schedule_is_disabled_during_migration_freeze():
     wf = _load("gmp-poller.yml")
-    expected_crons = [
-        "30 3 * * 1-5", "15 4 * * 1-5", "1 5 * * 1-5", "45 5 * * 1-5",
-        "30 6 * * 1-5", "15 7 * * 1-5", "1 8 * * 1-5", "45 8 * * 1-5",
-        "30 9 * * 1-5", "15 10 * * 1-5",
-    ]
-    assert [c["cron"] for c in wf["on"]["schedule"]] == expected_crons
+    assert "schedule" not in wf["on"]
     assert "workflow_dispatch" in wf["on"]
 
 
@@ -91,6 +87,7 @@ def test_poller_workflow_secret_names_match_config():
     assert set(env.keys()) == {
         "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO", "IPO_GURU_API_KEY",
         "GMP_MOVEMENT_THRESHOLD", "WATCH_LINK_SECRET", "WATCH_WORKER_URL",
+        "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID", "CLOUDFLARE_API_TOKEN",
     }
     for value in env.values():
         assert value.startswith("${{ secrets.")
@@ -130,23 +127,18 @@ def test_poller_workflow_run_step_also_skips_dev_dependencies():
     assert "uv run --no-dev" in step["run"]
 
 
-def test_collector_workflow_commits_database_even_after_a_prior_step_fails():
-    # If "Run the SEBI collector" exits non-zero (e.g. the SEBI 530 BLOCKED
-    # pagination failure), any notified_at/data written to the local
-    # SQLite file by the parts that DID succeed must still be committed
-    # and pushed — otherwise the next run re-discovers the same filings
-    # as unnotified and re-sends the same email every time. Confirmed
-    # live on 2026-11-01: two consecutive runs both logged "Sent alert
-    # email for 10 filing(s)" because this step was skipped on failure.
+def test_collector_workflow_no_longer_commits_a_database_file():
     wf = _load("sebi-collector.yml")
-    step = _find_step(wf, lambda s: "Commit and push" in s.get("name", ""))
-    assert step.get("if") == "always()"
+    for job in wf["jobs"].values():
+        for step in job["steps"]:
+            assert "Commit and push" not in step.get("name", "")
 
 
-def test_poller_workflow_commits_database_even_after_a_prior_step_fails():
+def test_poller_workflow_no_longer_commits_a_database_file():
     wf = _load("gmp-poller.yml")
-    step = _find_step(wf, lambda s: "Commit and push" in s.get("name", ""))
-    assert step.get("if") == "always()"
+    for job in wf["jobs"].values():
+        for step in job["steps"]:
+            assert "Commit and push" not in step.get("name", "")
 
 
 def test_watch_requests_workflow_triggers_on_repository_dispatch():
@@ -168,7 +160,20 @@ def test_watch_requests_workflow_runs_watch_handler_with_event_args():
     assert "github.event.client_payload.company_id" in step["run"]
 
 
-def test_watch_requests_workflow_commits_database_even_after_a_prior_step_fails():
+def test_watch_requests_workflow_no_longer_commits_a_database_file():
     wf = _load("watch-requests.yml")
-    step = _find_step(wf, lambda s: "Commit and push" in s.get("name", ""))
-    assert step.get("if") == "always()"
+    for job in wf["jobs"].values():
+        for step in job["steps"]:
+            assert "Commit and push" not in step.get("name", "")
+
+
+def test_watch_requests_workflow_secret_names_match_config():
+    wf = _load("watch-requests.yml")
+    step = _find_step(wf, lambda s: "ipo_watcher.watch_handler" in s.get("run", ""))
+    env = step.get("env", {})
+    assert set(env.keys()) == {
+        "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO",
+        "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID", "CLOUDFLARE_API_TOKEN",
+    }
+    for value in env.values():
+        assert value.startswith("${{ secrets.")

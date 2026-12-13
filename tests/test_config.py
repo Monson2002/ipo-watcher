@@ -60,3 +60,45 @@ def test_watch_worker_url_defaults_to_empty_string(monkeypatch):
     import importlib
     importlib.reload(config)
     assert config.WATCH_WORKER_URL == ""
+
+
+def test_cloudflare_account_id_defaults_to_empty_string(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "")
+    import importlib
+    importlib.reload(config)
+    assert config.CLOUDFLARE_ACCOUNT_ID == ""
+
+
+def test_cloudflare_account_id_reads_real_value(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acct-123")
+    import importlib
+    importlib.reload(config)
+    assert config.CLOUDFLARE_ACCOUNT_ID == "acct-123"
+
+
+def test_cloudflare_d1_database_id_defaults_to_empty_string(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_D1_DATABASE_ID", "")
+    import importlib
+    importlib.reload(config)
+    assert config.CLOUDFLARE_D1_DATABASE_ID == ""
+
+
+def test_cloudflare_d1_database_id_reads_real_value(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_D1_DATABASE_ID", "db-456")
+    import importlib
+    importlib.reload(config)
+    assert config.CLOUDFLARE_D1_DATABASE_ID == "db-456"
+
+
+def test_cloudflare_api_token_defaults_to_empty_string(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "")
+    import importlib
+    importlib.reload(config)
+    assert config.CLOUDFLARE_API_TOKEN == ""
+
+
+def test_cloudflare_api_token_reads_real_value(monkeypatch):
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok-789")
+    import importlib
+    importlib.reload(config)
+    assert config.CLOUDFLARE_API_TOKEN == "tok-789"

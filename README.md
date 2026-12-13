@@ -28,23 +28,37 @@ up with, which is exactly `ALERT_TO` here.
 
     uv run python -m ipo_watcher.run
 
-Check `logs/ipo_watcher.log` for what happened, `data/ipo_watcher.db` for
-stored filings, and `data/pdfs/` for downloaded documents.
+Check `logs/ipo_watcher.log` for what happened, and `data/pdfs/` for
+downloaded documents. Filing/GMP data itself lives in Cloudflare D1 in
+production (see "Database" below) or a local `data/ipo_watcher.db` file
+when `CLOUDFLARE_ACCOUNT_ID`/`CLOUDFLARE_D1_DATABASE_ID`/
+`CLOUDFLARE_API_TOKEN` aren't set.
 
 The very first run against an empty database will discover SEBI's entire
 recent Public Issues filing history (potentially hundreds of filings and
 several GB of PDFs) and may take a while. Subsequent runs are fast since
 only new filings are processed.
 
+## Database: Cloudflare D1
+
+Production data (companies, filings, GMP history, notification/watch
+state) lives in a Cloudflare D1 database, reached over its REST API via
+`ipo_watcher/d1_connection.py` — not a file committed to this repo.
+Local dev and the test suite always use a plain local SQLite file instead
+(no Cloudflare config needed for either). Migrated off a git-committed
+`data/ipo_watcher.db` on 2026-12-13 — see
+`docs/superpowers/specs/2026-12-13-d1-database-migration-design.md` for
+why (git pull friction, bad git hygiene for a binary file) and how (a
+zero-code-change adapter, confirmed via a live spike against a real D1
+database before building it).
+
 ## Deployment: GitHub Actions (live)
 
 This project runs on two scheduled GitHub Actions workflows —
 `.github/workflows/sebi-collector.yml` and `.github/workflows/gmp-poller.yml`
-— not a manually-installed cron job. Each run checks out the repo, runs the
-relevant module, and commits+pushes `data/ipo_watcher.db` back if it
-changed, so the database persists between ephemeral runner instances. Both
-workflows share one concurrency group (`ipo-watcher-db-write`) so they never
-race on that commit.
+— not a manually-installed cron job. Both workflows share one concurrency
+group (`ipo-watcher-db-write`) — a safety net against racing D1 writes,
+though D1 already serializes concurrent writes on its own.
 
 - **SEBI collector** — runs Mon/Wed/Fri at 9:00 AM IST (`30 3 * * 1,3,5` UTC
   in the workflow file), with `--skip-pdf-download` (ephemeral runners can't
@@ -54,7 +68,9 @@ race on that commit.
   times.
 
 Required repo secrets: `RESEND_API_KEY`, `ALERT_FROM`, `ALERT_TO` (both
-workflows), plus `IPO_GURU_API_KEY` and the optional `GMP_MOVEMENT_THRESHOLD`
+workflows), `CLOUDFLARE_ACCOUNT_ID`/`CLOUDFLARE_D1_DATABASE_ID`/
+`CLOUDFLARE_API_TOKEN` (all three workflows, including `watch-requests.yml`
+below), plus `IPO_GURU_API_KEY` and the optional `GMP_MOVEMENT_THRESHOLD`
 (poller only — leave unset for the 3.0 default). Trigger either workflow
 manually via `workflow_dispatch` in the Actions tab to test without waiting
 for the schedule.
@@ -78,7 +94,8 @@ user-deployed infrastructure, not part of this repo's GitHub Actions setup.
 It dispatches a `repository_dispatch` event that a third workflow,
 `.github/workflows/watch-requests.yml`, picks up and runs through
 `ipo_watcher/watch_handler.py` — sharing the same `ipo-watcher-db-write`
-concurrency group as the two cron workflows above.
+concurrency group as the two cron workflows above, and reading/writing the
+same Cloudflare D1 database.
 
 Two additional secrets are required once the Worker is deployed:
 `WATCH_LINK_SECRET` (shared between this repo and the Worker, signs/verifies

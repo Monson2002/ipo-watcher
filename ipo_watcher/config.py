@@ -39,3 +39,12 @@ WATCH_LINK_SECRET = _env("WATCH_LINK_SECRET")
 # The deployed Worker's base URL - not a secret, just unknown until the
 # one-time Cloudflare deploy happens.
 WATCH_WORKER_URL = _env("WATCH_WORKER_URL")
+
+# Cloudflare D1 connection settings for ipo_watcher.d1_connection.D1Connection.
+# When all three are set, db.connect() talks to D1 over its REST API
+# instead of opening a local sqlite3 file - production (GitHub Actions)
+# only. Local dev and the test suite never set these, so they always get
+# plain sqlite3.
+CLOUDFLARE_ACCOUNT_ID = _env("CLOUDFLARE_ACCOUNT_ID")
+CLOUDFLARE_D1_DATABASE_ID = _env("CLOUDFLARE_D1_DATABASE_ID")
+CLOUDFLARE_API_TOKEN = _env("CLOUDFLARE_API_TOKEN")

@@ -3,6 +3,7 @@ import sqlite3
 import pytest
 
 from ipo_watcher import db
+from ipo_watcher.d1_connection import D1Connection
 
 
 @pytest.fixture
@@ -451,4 +452,21 @@ def test_init_db_adds_listing_columns_to_pre_existing_gmp_snapshots_table():
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(gmp_snapshots)")}
     assert "listing_price" in cols
     assert "listing_gain_percent" in cols
+    conn.close()
+
+
+def test_connect_returns_d1_connection_when_cloudflare_config_set(monkeypatch):
+    monkeypatch.setattr(db.config, "CLOUDFLARE_ACCOUNT_ID", "acct")
+    monkeypatch.setattr(db.config, "CLOUDFLARE_D1_DATABASE_ID", "dbid")
+    monkeypatch.setattr(db.config, "CLOUDFLARE_API_TOKEN", "tok")
+    conn = db.connect("ignored/path.db")
+    assert isinstance(conn, D1Connection)
+
+
+def test_connect_returns_sqlite_connection_when_cloudflare_config_unset(tmp_path, monkeypatch):
+    monkeypatch.setattr(db.config, "CLOUDFLARE_ACCOUNT_ID", "")
+    monkeypatch.setattr(db.config, "CLOUDFLARE_D1_DATABASE_ID", "")
+    monkeypatch.setattr(db.config, "CLOUDFLARE_API_TOKEN", "")
+    conn = db.connect(str(tmp_path / "test.db"))
+    assert isinstance(conn, sqlite3.Connection)
     conn.close()

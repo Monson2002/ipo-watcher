@@ -3,7 +3,7 @@ import sqlite3
 import hashlib
 import datetime
 
-from . import config
+from . import config, d1_connection
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS companies (
@@ -85,6 +85,10 @@ CREATE TABLE IF NOT EXISTS listing_day_notifications (
 
 
 def connect(db_path):
+    if config.CLOUDFLARE_ACCOUNT_ID and config.CLOUDFLARE_D1_DATABASE_ID and config.CLOUDFLARE_API_TOKEN:
+        return d1_connection.D1Connection(
+            config.CLOUDFLARE_ACCOUNT_ID, config.CLOUDFLARE_D1_DATABASE_ID, config.CLOUDFLARE_API_TOKEN,
+        )
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
