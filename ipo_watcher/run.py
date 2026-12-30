@@ -4,7 +4,7 @@ import logging.handlers
 import os
 import time
 
-from . import config, db, sebi_source, downloader, notifier, scoring, watch_links
+from . import config, db, sebi_source, downloader, notifier, watch_links
 
 MAX_PAGES = 20  # safety cap; normal runs stop once a page yields nothing new
 REQUEST_DELAY_SECONDS = 0.5  # courtesy delay between outbound requests
@@ -124,35 +124,19 @@ def _attach_watch_link(conn, row, company_id):
         row["watch_link_url"] = url
 
 
-def _gmp_prediction_text(conn, company_id):
-    if db.get_latest_is_listed(conn, company_id):
-        return None, "Already listed - GMP prediction no longer applicable."
-    gmp_pct = db.get_latest_gmp_pct(conn, company_id)
-    if gmp_pct is None:
-        return None, "GMP not yet available."
-    return gmp_pct, scoring.format_prediction(scoring.predict_listing_gain(gmp_pct))
-
-
 def send_pending_alert(conn):
     rows = db.get_unnotified_filings(conn)
     if not rows:
         log.info("No new filings to alert on")
         return True
     enriched_rows = []
-    pending_notifications = []
     for r in rows:
         row = dict(r)
-        gmp_pct, prediction_text = _gmp_prediction_text(conn, row["company_id"])
-        row["gmp_prediction"] = prediction_text
         _attach_watch_link(conn, row, row["company_id"])
-        if gmp_pct is not None:
-            pending_notifications.append((row["company_id"], gmp_pct))
         enriched_rows.append(row)
     ok = notifier.send_alert(enriched_rows)
     if ok:
         db.mark_notified(conn, [r["id"] for r in rows])
-        for company_id, gmp_pct in pending_notifications:
-            db.record_gmp_notification(conn, company_id, gmp_pct)
         log.info("Sent alert email for %d filing(s)", len(rows))
         return True
     else:
@@ -170,7 +154,7 @@ def send_watch_rejected(company_name, reason):
 
 def send_application_open_alerts(conn, rows):
     """Thin wrapper so gmp_source.py's cron entry calls into run.py for
-    alerting (matching send_gmp_update_alerts), keeping gmp_source.py as
+    alerting, keeping gmp_source.py as
     pure fetch/store. Also attaches each row's watch/unwatch link."""
     for row in rows:
         _attach_watch_link(conn, row, row["company_id"])
@@ -181,26 +165,29 @@ def send_watch_digest(conn):
     today = datetime.datetime.now(config.IST).date().isoformat()
     rows = []
     for company_id in db.get_watched_company_ids(conn):
-        is_listed = db.get_latest_is_listed(conn, company_id)
-        close_date = db.get_latest_close_date(conn, company_id)
-        if is_listed or (close_date is not None and close_date < today):
+        s = db.get_latest_snapshot(conn, company_id)
+        if s is None or s["status"] not in ("upcoming", "open"):
+            continue
+        if s["status"] == "upcoming" and s["open_date"] is None:
+            # No date yet means nothing useful to report, and such a row can
+            # sit frozen outside the 20-row window - skip rather than repeat
+            # "not yet available" every day.
             continue
         if db.has_sent_watch_digest_today(conn, company_id, today):
             continue
-        gmp_pct = db.get_latest_gmp_pct(conn, company_id)
-        if gmp_pct is None:
-            continue
         company_row = conn.execute("SELECT name FROM companies WHERE id = ?", (company_id,)).fetchone()
+        close_date = s["close_date"]
         days_to_close = None
         if close_date is not None:
             days_to_close = (datetime.date.fromisoformat(close_date) - datetime.date.fromisoformat(today)).days
         digest_row = {
             "company_id": company_id,
             "company_name": company_row["name"],
-            "gmp_pct": gmp_pct,
+            "status": s["status"],
             "close_date": close_date,
             "days_to_close": days_to_close,
-            "prediction_text": scoring.format_prediction(scoring.predict_listing_gain(gmp_pct)),
+            "qib_times": s["qib_times"], "nii_times": s["nii_times"],
+            "retail_times": s["retail_times"], "total_times": s["total_times"],
         }
         _attach_watch_link(conn, digest_row, company_id)
         rows.append(digest_row)
@@ -211,53 +198,6 @@ def send_watch_digest(conn):
             db.record_watch_digest_notification(conn, r["company_id"], today)
         return True
     return False
-
-
-def send_gmp_update_alerts(conn):
-    today = datetime.datetime.now(config.IST).date().isoformat()
-    rows = []
-    for company_id in db.get_filing_notified_company_ids(conn):
-        if db.is_watching(conn, company_id):
-            # Watching replaces this threshold alert with the daily
-            # digest (send_watch_digest) — never both.
-            continue
-        is_listed = db.get_latest_is_listed(conn, company_id)
-        close_date = db.get_latest_close_date(conn, company_id)
-        if is_listed or (close_date is not None and close_date < today):
-            continue
-        last_notified = db.get_last_notified_gmp_pct(conn, company_id)
-        latest_pct = db.get_latest_gmp_pct(conn, company_id)
-        if latest_pct is None:
-            continue
-        # No baseline yet means GMP just became available for the first
-        # time for a company we've already told the user about — that's
-        # inherently notify-worthy, not a "move" to measure against the
-        # threshold.
-        if last_notified is not None and round(abs(latest_pct - last_notified), 6) < config.GMP_MOVEMENT_THRESHOLD:
-            continue
-        company_row = conn.execute(
-            "SELECT name FROM companies WHERE id = ?", (company_id,)
-        ).fetchone()
-        row = {
-            "company_name": company_row["name"],
-            "old_pct": last_notified,
-            "new_pct": latest_pct,
-            "prediction_text": scoring.format_prediction(scoring.predict_listing_gain(latest_pct)),
-            "closing_today": close_date == today,
-        }
-        _attach_watch_link(conn, row, company_id)
-        rows.append(row)
-        db.record_gmp_notification(conn, company_id, latest_pct)
-    if rows:
-        plural = "y" if len(rows) == 1 else "ies"
-        ok = notifier.send_gmp_update_alert(rows)
-        if ok:
-            log.info("Sent GMP update alert for %d compan%s", len(rows), plural)
-            return True
-        else:
-            log.error("Failed to send GMP update alert for %d compan%s", len(rows), plural)
-            return False
-    return True
 
 
 def main(skip_pdf_download=False):
@@ -281,6 +221,56 @@ def main(skip_pdf_download=False):
     return ok
 
 
+THRESHOLD_LEVELS = {"qib": (50.0, 100.0, 200.0), "total": (50.0, 100.0)}
+CLOSED_ELIGIBLE_DAYS = 7
+_THRESHOLD_LABELS = {"qib": "QIB", "total": "Total"}
+
+
+def send_subscription_threshold_alerts(conn):
+    today = datetime.datetime.now(config.IST).date().isoformat()
+    rows, to_record = [], []
+    stale_before = (datetime.date.fromisoformat(today) - datetime.timedelta(days=CLOSED_ELIGIBLE_DAYS)).isoformat()
+    for s in db.get_latest_snapshots_with_status(conn, ("open", "closed")):
+        # A "closed" snapshot that never flips to "listed" (e.g. it fell out of
+        # the 20-row window) has frozen figures; stop checking it after a week.
+        if s["status"] == "closed" and (s["close_date"] is None or s["close_date"] < stale_before):
+            continue
+        company_id = s["company_id"]
+        crossed, levels_by_metric = [], {}
+        for metric, levels in THRESHOLD_LEVELS.items():
+            v = s[f"{metric}_times"]
+            if v is None:
+                continue
+            reached = [l for l in levels if v >= l]
+            done = db.get_notified_threshold_levels(conn, company_id, metric)
+            new = [l for l in reached if l not in done]
+            if new:
+                crossed.append(f"{_THRESHOLD_LABELS[metric]} crossed {max(new):g}×")
+                levels_by_metric[metric] = reached
+        if not crossed:
+            continue
+        row = {
+            "company_name": s["company_name"], "crossed": crossed,
+            "qib_times": s["qib_times"], "nii_times": s["nii_times"],
+            "retail_times": s["retail_times"], "total_times": s["total_times"],
+            "close_date": s["close_date"],
+            "is_final": s["close_date"] is not None and today > s["close_date"],
+        }
+        _attach_watch_link(conn, row, company_id)
+        rows.append(row)
+        to_record.append((company_id, levels_by_metric))
+    if not rows:
+        return True
+    if not notifier.send_subscription_threshold_alert(rows):
+        log.error("Failed to send subscription threshold alert for %d IPO(s)", len(rows))
+        return False
+    for company_id, levels_by_metric in to_record:
+        for metric, levels in levels_by_metric.items():
+            db.record_threshold_notifications(conn, company_id, metric, levels)
+    log.info("Sent subscription threshold alert for %d IPO(s)", len(rows))
+    return True
+
+
 if __name__ == "__main__":
     import argparse
     import sys
@@ -288,3 +278,4 @@ if __name__ == "__main__":
     parser.add_argument("--skip-pdf-download", action="store_true")
     args = parser.parse_args()
     sys.exit(0 if main(skip_pdf_download=args.skip_pdf_download) else 1)
+

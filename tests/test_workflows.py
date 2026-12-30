@@ -91,7 +91,7 @@ def test_poller_workflow_secret_names_match_config():
     env = step.get("env", {})
     assert set(env.keys()) == {
         "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO", "IPO_GURU_API_KEY",
-        "GMP_MOVEMENT_THRESHOLD", "WATCH_LINK_SECRET", "WATCH_WORKER_URL",
+        "WATCH_LINK_SECRET", "WATCH_WORKER_URL",
         "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID", "CLOUDFLARE_API_TOKEN",
     }
     for value in env.values():

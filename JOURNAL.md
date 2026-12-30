@@ -852,3 +852,43 @@ happened and why*, not the technical detail.
   `close_date="2026-12-10"` literal that real wall-clock time has now
   passed — confirmed via `git stash` that they fail identically at the
   base commit, so left alone as out of scope for this change.
+
+## 2026-12-30 — IPO Guru v3: dropping GMP, alerting on subscription instead
+
+- Two IPO Guru changes are landing together. GMP may stop after 31 Dec: their
+  developer email blamed SEBI's GMP advisories. API v2 is retired after
+  15 Jan 2027, and v3's docs have no GMP at all. Once GMP is gone, the
+  poller drops every row, which would also silence the date and
+  listing alerts that never needed GMP.
+- Decided: keep the date and listing alerts, drop every GMP feature
+  including the estimate, and show no estimates at all. The new
+  signal is subscription: QIB, NII, Retail and Total ×, sent as threshold
+  alerts that replace the GMP-moved emails.
+- Checked the research dataset before picking levels. Financials have about zero
+  rank correlation with listing gain. QIB (0.70) and Total (0.68) lead.
+  Both metrics jump at about 50×: below 10× only ~40% of IPOs listed above issue,
+  and above 50× it's ~93–97%. Levels: QIB 50/100/200, Total 50/100.
+- Wrote `docs/superpowers/specs/2026-12-30-ipo-guru-v3-subscription-alerts-design.md`.
+  It went through a builder check. Calls made from that: the digest is
+  limited to upcoming/open IPOs, and there's a one-time backfill so watch-rejected
+  still knows which companies already listed. Deleted the earlier
+  keep-GMP plan, since its premise is dead. One live v3 call is needed to
+  confirm the free plan includes subscription figures before any code.
+- Built it the same day, task by task with a review after each, then a whole-branch
+  review. That review caught a real production risk: the one-time backfill query was
+  quadratic per company (v2 re-polled every past IPO, so ~490 rows per company by
+  cutover). That's ~7M D1 row reads in one statement, enough to blow a free-plan
+  daily read budget and take down every workflow on cutover day. It's now
+  `MAX(id) GROUP BY company_id`: same rows, ~1000× faster on the real snapshot.
+  Ended at 245 tests, all green. Everything is staged, not committed. It needs
+  to deploy before 15 Jan, ideally before GMP-less v2 responses silence the date alerts.
+- Then cleared the review's deferred minors too. The threshold check now reads every
+  company's latest open/closed snapshot (with its name) in one query, instead of
+  a D1 round trip per company ever seen. The digest no longer prints "-1 days to
+  close" when IPO Guru's status lags. Also added the missing tests (no "(final)"
+  on close day; a snapshot with null status gets no digest). 249 tests, all green.
+- A final pre-merge review came back ready to merge, with four minors, and I fixed them too.
+  The listing-day email now says "listed on <date>" when it arrives late. Threshold
+  checks drop a "closed" IPO a week after close. The threshold email lost its
+  trailing blank line. Withdrawn IPOs get no "opens today" alert, and upcoming IPOs
+  with no open date are left out of the digest. 255 tests, all green.

@@ -82,6 +82,33 @@ CREATE TABLE IF NOT EXISTS listing_day_notifications (
     notified_at TEXT NOT NULL,
     UNIQUE(company_id)
 );
+
+CREATE TABLE IF NOT EXISTS ipo_snapshots (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id       INTEGER NOT NULL REFERENCES companies(id),
+    status           TEXT,
+    open_date        TEXT,
+    close_date       TEXT,
+    listing_date     TEXT,
+    listing_price    REAL,
+    listing_gain_pct REAL,
+    qib_times        REAL,
+    nii_times        REAL,
+    retail_times     REAL,
+    total_times      REAL,
+    polled_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ipo_snapshots_company ON ipo_snapshots(company_id);
+
+CREATE TABLE IF NOT EXISTS subscription_threshold_notifications (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    metric      TEXT NOT NULL,
+    level       REAL NOT NULL,
+    notified_at TEXT NOT NULL,
+    UNIQUE(company_id, metric, level)
+);
 """
 
 
@@ -114,9 +141,21 @@ def init_db(conn):
     # already-deployed DB — confirmed live 2026-11-22, the real DB was
     # missing open_date and every poll would crash on the first INSERT.
     _ensure_column(conn, "gmp_snapshots", "open_date", "TEXT")
-    _ensure_column(conn, "gmp_snapshots", "listing_price", "REAL")
-    _ensure_column(conn, "gmp_snapshots", "listing_gain_percent", "REAL")
+    _backfill_ipo_snapshots(conn)
     conn.commit()
+
+
+def _backfill_ipo_snapshots(conn):
+    # One-time seed from the latest gmp_snapshots row per company, so an
+    # already-listed company outside the v3 20-row window is still rejected.
+    if conn.execute("SELECT 1 FROM ipo_snapshots LIMIT 1").fetchone():
+        return
+    conn.execute(
+        """INSERT INTO ipo_snapshots (company_id, status, open_date, close_date, polled_at)
+           SELECT g.company_id, CASE WHEN g.is_listed = 1 THEN 'listed' END, g.open_date, g.close_date, g.polled_at
+           FROM gmp_snapshots g
+           WHERE g.id IN (SELECT MAX(id) FROM gmp_snapshots GROUP BY company_id)"""
+    )
 
 
 def _ensure_column(conn, table, column, column_type):
@@ -202,30 +241,6 @@ def set_pdf_info(conn, filing_id, pdf_path, pdf_sha256):
     conn.commit()
 
 
-def record_gmp_snapshot(
-    conn, company_id, gmp_pct, gmp_rupees=None, close_date=None, is_listed=None,
-    open_date=None, listing_price=None, listing_gain_percent=None,
-):
-    conn.execute(
-        """INSERT INTO gmp_snapshots
-           (company_id, gmp_rupees, gmp_pct, close_date, is_listed, open_date,
-            listing_price, listing_gain_percent, polled_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (
-            company_id,
-            gmp_rupees,
-            gmp_pct,
-            close_date,
-            None if is_listed is None else int(is_listed),
-            open_date,
-            listing_price,
-            listing_gain_percent,
-            _now_iso(),
-        ),
-    )
-    conn.commit()
-
-
 def has_notified_application_open(conn, company_id, open_date):
     row = conn.execute(
         "SELECT 1 FROM application_open_notifications WHERE company_id = ? AND open_date = ? LIMIT 1",
@@ -242,62 +257,75 @@ def record_application_open_notification(conn, company_id, open_date):
     conn.commit()
 
 
-def get_latest_gmp_pct(conn, company_id):
-    row = conn.execute(
-        "SELECT gmp_pct FROM gmp_snapshots WHERE company_id = ? ORDER BY polled_at DESC, id DESC LIMIT 1",
-        (company_id,),
-    ).fetchone()
-    return row["gmp_pct"] if row else None
-
-
-def get_latest_close_date(conn, company_id):
-    row = conn.execute(
-        "SELECT close_date FROM gmp_snapshots WHERE company_id = ? ORDER BY polled_at DESC, id DESC LIMIT 1",
-        (company_id,),
-    ).fetchone()
-    return row["close_date"] if row else None
-
-
-def get_latest_is_listed(conn, company_id):
-    row = conn.execute(
-        "SELECT is_listed FROM gmp_snapshots WHERE company_id = ? ORDER BY polled_at DESC, id DESC LIMIT 1",
-        (company_id,),
-    ).fetchone()
-    if row is None or row["is_listed"] is None:
-        return None
-    return bool(row["is_listed"])
-
-
-def record_gmp_notification(conn, company_id, gmp_pct):
+def record_ipo_snapshot(
+    conn, company_id, *, status=None, open_date=None, close_date=None, listing_date=None,
+    listing_price=None, listing_gain_pct=None, qib_times=None, nii_times=None,
+    retail_times=None, total_times=None,
+):
     conn.execute(
-        "INSERT INTO gmp_notifications (company_id, gmp_pct, notified_at) VALUES (?, ?, ?)",
-        (company_id, gmp_pct, _now_iso()),
+        """INSERT INTO ipo_snapshots
+           (company_id, status, open_date, close_date, listing_date, listing_price,
+            listing_gain_pct, qib_times, nii_times, retail_times, total_times, polled_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (company_id, status, open_date, close_date, listing_date, listing_price,
+         listing_gain_pct, qib_times, nii_times, retail_times, total_times, _now_iso()),
     )
     conn.commit()
 
 
-def get_last_notified_gmp_pct(conn, company_id):
+def get_latest_snapshot(conn, company_id):
     row = conn.execute(
-        "SELECT gmp_pct FROM gmp_notifications WHERE company_id = ? ORDER BY notified_at DESC, id DESC LIMIT 1",
+        "SELECT * FROM ipo_snapshots WHERE company_id = ? ORDER BY polled_at DESC, id DESC LIMIT 1",
         (company_id,),
     ).fetchone()
-    return row["gmp_pct"] if row else None
+    return dict(row) if row else None
 
 
-def get_notified_company_ids(conn):
+def get_latest_snapshots_with_status(conn, statuses):
+    """Each company's latest snapshot, with its name, when that snapshot's
+    status is in `statuses` — one query instead of a D1 round trip per
+    company (the set of snapshotted companies only ever grows)."""
+    placeholders = ", ".join("?" for _ in statuses)
     return [
-        row["company_id"]
-        for row in conn.execute("SELECT DISTINCT company_id FROM gmp_notifications")
-    ]
-
-
-def get_filing_notified_company_ids(conn):
-    return [
-        row["company_id"]
-        for row in conn.execute(
-            "SELECT DISTINCT company_id FROM filings WHERE notified_at IS NOT NULL"
+        dict(r) for r in conn.execute(
+            f"""SELECT s.*, c.name AS company_name FROM ipo_snapshots s
+                JOIN companies c ON c.id = s.company_id
+                WHERE s.id IN (SELECT MAX(id) FROM ipo_snapshots GROUP BY company_id)
+                  AND s.status IN ({placeholders})
+                ORDER BY s.company_id""",
+            tuple(statuses),
         )
     ]
+
+
+def get_latest_close_date(conn, company_id):
+    snap = get_latest_snapshot(conn, company_id)
+    return snap["close_date"] if snap else None
+
+
+def get_latest_is_listed(conn, company_id):
+    snap = get_latest_snapshot(conn, company_id)
+    if snap is None or snap["status"] is None:
+        return None
+    return snap["status"] == "listed"
+
+
+def get_notified_threshold_levels(conn, company_id, metric):
+    rows = conn.execute(
+        "SELECT level FROM subscription_threshold_notifications WHERE company_id = ? AND metric = ?",
+        (company_id, metric),
+    )
+    return {r["level"] for r in rows}
+
+
+def record_threshold_notifications(conn, company_id, metric, levels):
+    for level in levels:
+        conn.execute(
+            """INSERT OR IGNORE INTO subscription_threshold_notifications
+               (company_id, metric, level, notified_at) VALUES (?, ?, ?, ?)""",
+            (company_id, metric, level, _now_iso()),
+        )
+    conn.commit()
 
 
 def add_watch(conn, company_id):

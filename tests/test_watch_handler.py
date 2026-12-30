@@ -19,7 +19,7 @@ def test_watch_ipo_rejects_already_listed_company(tmp_path):
     conn = db.connect(db_path)
     db.init_db(conn)
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.record_gmp_snapshot(conn, company_id, gmp_pct=18.4, is_listed=True)
+    db.record_ipo_snapshot(conn, company_id, status="listed")
     conn.close()
     with patch("ipo_watcher.watch_handler.config.DB_PATH", db_path), \
          patch("ipo_watcher.watch_handler._run.send_watch_rejected", return_value=True) as mock_reject:
@@ -35,7 +35,7 @@ def test_watch_ipo_rejects_closed_company(tmp_path):
     conn = db.connect(db_path)
     db.init_db(conn)
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.record_gmp_snapshot(conn, company_id, gmp_pct=18.4, close_date="2000-01-01")
+    db.record_ipo_snapshot(conn, company_id, status="open", close_date="2000-01-01")
     conn.close()
     with patch("ipo_watcher.watch_handler.config.DB_PATH", db_path), \
          patch("ipo_watcher.watch_handler._run.send_watch_rejected", return_value=True) as mock_reject:

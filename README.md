@@ -1,14 +1,16 @@
 # ipo-watcher
 
 Watches SEBI's Public Issues filings (DRHP/RHP/Prospectus/Addenda/Corrigenda)
-and emails an alert when a new one appears. Also polls live Grey Market
-Premium (GMP) data and sends three kinds of follow-up email: GMP first
-becoming available or moving ≥3 percentage points, a one-time "opens for
-bidding today" alert the day an IPO's application window actually opens,
-and a GMP-based gain estimate included in the original filing alert once
-GMP data exists — deliberately not labeled a "prediction," and always
-shown with a disclaimer, per SEBI's PR No. 75/2026 advisory against
-treating GMP as a listing-price indicator (see `ipo_watcher/scoring.py`).
+and emails an alert when a new one appears. Also polls live IPO
+subscription data from IPO Guru (API v3) and sends follow-up email:
+an alert when an open IPO's QIB subscription crosses 50×/100×/200× or its
+total subscription crosses 50×/100×, and a one-time "opens for bidding
+today" alert the day an IPO's application window actually opens. Emails
+show figures only, never an estimate or prediction. IPO Guru stopped
+publishing Grey Market Premium data, so the GMP features were removed on
+2026-12-30.
+
+IPO Data By IPO Guru — https://www.ipoguru.in
 
 ## Setup
 
@@ -29,7 +31,7 @@ up with, which is exactly `ALERT_TO` here.
     uv run python -m ipo_watcher.run
 
 Check `logs/ipo_watcher.log` for what happened, and `data/pdfs/` for
-downloaded documents. Filing/GMP data itself lives in Cloudflare D1 in
+downloaded documents. Filing/IPO data itself lives in Cloudflare D1 in
 production (see "Database" below) or a local `data/ipo_watcher.db` file
 when `CLOUDFLARE_ACCOUNT_ID`/`CLOUDFLARE_D1_DATABASE_ID`/
 `CLOUDFLARE_API_TOKEN` aren't set.
@@ -41,7 +43,7 @@ only new filings are processed.
 
 ## Database: Cloudflare D1
 
-Production data (companies, filings, GMP history, notification/watch
+Production data (companies, filings, IPO subscription history, notification/watch
 state) lives in a Cloudflare D1 database, reached over its REST API via
 `ipo_watcher/d1_connection.py` — not a file committed to this repo.
 Local dev and the test suite always use a plain local SQLite file instead
@@ -67,15 +69,15 @@ from both passing the same check and both sending.
 - **SEBI collector** — runs Mon/Wed/Fri at 9:00 AM IST (`30 3 * * 1,3,5` UTC
   in the workflow file), with `--skip-pdf-download` (ephemeral runners can't
   persist PDFs — run locally if you need the actual files).
-- **GMP poller** — runs 10 times/weekday across market hours, respecting IPO
-  Guru's free-tier 10 requests/day cap; see the workflow file for the exact
-  times.
+- **IPO poller** (`gmp-poller.yml`, module `gmp_source`) — runs 10
+  times/weekday across market hours, one IPO Guru v3 request per poll
+  (about 220 of the free tier's 300 requests/month); see the workflow file
+  for the exact times.
 
 Required repo secrets: `RESEND_API_KEY`, `ALERT_FROM`, `ALERT_TO` (both
 workflows), `CLOUDFLARE_ACCOUNT_ID`/`CLOUDFLARE_D1_DATABASE_ID`/
 `CLOUDFLARE_API_TOKEN` (all three workflows, including `watch-requests.yml`
-below), plus `IPO_GURU_API_KEY` and the optional `GMP_MOVEMENT_THRESHOLD`
-(poller only — leave unset for the 3.0 default). Trigger either workflow
+below), plus `IPO_GURU_API_KEY` (poller only). Trigger either workflow
 manually via `workflow_dispatch` in the Actions tab to test without waiting
 for the schedule.
 
@@ -84,10 +86,10 @@ Design/history: `docs/superpowers/specs/2026-10-25-github-actions-deployment-des
 ## Watch IPO
 
 Every alert email carries a one-click watch (or unwatch, once already
-watching) link for that IPO. Watching replaces the regular "GMP moved"
-threshold alert with a once-daily digest email that keeps arriving until
+watching) link for that IPO. Watching adds a once-daily digest email that keeps arriving until
 the company's application window closes, plus a one-time email with the
-real listing price (and gain %, once available) the day it lists. Watching
+real listing price (and gain %, once available) once it lists (dated, if it
+arrives after listing day). Watching
 an already-listed or already-closed company is rejected with an
 explanatory email rather than silently doing nothing.
 
