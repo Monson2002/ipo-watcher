@@ -16,7 +16,7 @@ def test_env_returns_default_when_truly_unset(monkeypatch):
     assert config._env("TEST_ENV_VAR_UNSET") == ""
 
 
-def test_alert_from_defaults_to_resend_onboarding_address(monkeypatch):
+def test_alert_from_defaults_to_empty(monkeypatch):
     # Set (not delete) to "": load_dotenv() never overrides an already-present
     # var, even an empty one, so this survives config.py's own load_dotenv()
     # call on reload — delenv alone would let a real local .env file's
@@ -24,7 +24,15 @@ def test_alert_from_defaults_to_resend_onboarding_address(monkeypatch):
     monkeypatch.setenv("ALERT_FROM", "")
     import importlib
     importlib.reload(config)
-    assert config.ALERT_FROM == "onboarding@resend.dev"
+    assert config.ALERT_FROM == ""
+
+
+def test_brevo_api_key_read_from_env(monkeypatch):
+    monkeypatch.setenv("BREVO_API_KEY", "xkeysib-abc")
+    import importlib
+    importlib.reload(config)
+    assert config.BREVO_API_KEY == "xkeysib-abc"
+    assert not hasattr(config, "RESEND_API_KEY")
 
 
 def test_watch_link_secret_defaults_to_empty_string(monkeypatch):

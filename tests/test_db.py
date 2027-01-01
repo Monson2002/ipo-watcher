@@ -6,6 +6,11 @@ from ipo_watcher import db
 from ipo_watcher.d1_connection import D1Connection
 
 
+@pytest.fixture(autouse=True)
+def _no_owner(monkeypatch):
+    monkeypatch.setattr(db.config, "ALERT_TO", "")
+
+
 @pytest.fixture
 def conn():
     c = db.connect(":memory:")
@@ -244,57 +249,142 @@ def test_get_filings_needing_download_and_set_pdf_info(conn):
     assert db.get_filings_needing_download(conn) == []
 
 
-def test_add_watch_then_is_watching(conn):
-    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    assert db.is_watching(conn, company_id) is False
-    db.add_watch(conn, company_id)
-    assert db.is_watching(conn, company_id) is True
+@pytest.fixture
+def sub(conn):
+    return db.add_subscriber(conn, "Someone", "someone@x.com")[0]
 
 
-def test_add_watch_is_idempotent(conn):
+def test_add_watch_then_is_watching(conn, sub):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.add_watch(conn, company_id)
-    db.add_watch(conn, company_id)  # must not raise
+    assert db.is_watching(conn, sub, company_id) is False
+    db.add_watch(conn, sub, company_id)
+    assert db.is_watching(conn, sub, company_id) is True
+
+
+def test_add_watch_is_idempotent(conn, sub):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    db.add_watch(conn, sub, company_id)
+    db.add_watch(conn, sub, company_id)  # must not raise
     count = conn.execute(
-        "SELECT COUNT(*) AS n FROM watched_companies WHERE company_id = ?", (company_id,)
+        "SELECT COUNT(*) AS n FROM subscriber_watches WHERE company_id = ?", (company_id,)
     ).fetchone()["n"]
     assert count == 1
 
 
-def test_remove_watch_then_is_watching_false(conn):
+def test_remove_watch_then_is_watching_false(conn, sub):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.add_watch(conn, company_id)
-    db.remove_watch(conn, company_id)
-    assert db.is_watching(conn, company_id) is False
+    db.add_watch(conn, sub, company_id)
+    db.remove_watch(conn, sub, company_id)
+    assert db.is_watching(conn, sub, company_id) is False
 
 
-def test_remove_watch_on_never_watched_company_is_a_no_op(conn):
+def test_remove_watch_on_never_watched_company_is_a_no_op(conn, sub):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.remove_watch(conn, company_id)  # must not raise
-    assert db.is_watching(conn, company_id) is False
+    db.remove_watch(conn, sub, company_id)  # must not raise
+    assert db.is_watching(conn, sub, company_id) is False
 
 
-def test_get_watched_company_ids_returns_only_watched(conn):
+def test_get_watched_company_ids_returns_only_watched(conn, sub):
     watched_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
     unwatched_id, _ = db._get_or_create_company(conn, "Gaurik Fashions Limited")
-    db.add_watch(conn, watched_id)
-    assert db.get_watched_company_ids(conn) == [watched_id]
-    assert unwatched_id not in db.get_watched_company_ids(conn)
+    db.add_watch(conn, sub, watched_id)
+    assert db.get_watched_company_ids(conn, sub) == [watched_id]
+    assert unwatched_id not in db.get_watched_company_ids(conn, sub)
 
 
-def test_watch_digest_notification_round_trip(conn):
+def test_watch_digest_notification_round_trip(conn, sub):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    assert db.has_sent_watch_digest_today(conn, company_id, "2026-12-05") is False
-    db.record_watch_digest_notification(conn, company_id, "2026-12-05")
-    assert db.has_sent_watch_digest_today(conn, company_id, "2026-12-05") is True
-    assert db.has_sent_watch_digest_today(conn, company_id, "2026-12-06") is False
+    assert db.has_sent_watch_digest_today(conn, sub, company_id, "2026-12-05") is False
+    db.record_watch_digest_notification(conn, sub, company_id, "2026-12-05")
+    assert db.has_sent_watch_digest_today(conn, sub, company_id, "2026-12-05") is True
+    assert db.has_sent_watch_digest_today(conn, sub, company_id, "2026-12-06") is False
 
 
-def test_listing_day_notification_round_trip(conn):
+def test_listing_day_notification_round_trip(conn, sub):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    assert db.has_notified_listing_day(conn, company_id) is False
-    db.record_listing_day_notification(conn, company_id)
-    assert db.has_notified_listing_day(conn, company_id) is True
+    assert db.has_notified_listing_day(conn, sub, company_id) is False
+    db.record_listing_day_notification(conn, sub, company_id)
+    assert db.has_notified_listing_day(conn, sub, company_id) is True
+
+
+def test_owner_seed_is_idempotent_and_found_by_email(conn, monkeypatch):
+    a, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    conn.execute("INSERT INTO watched_companies (company_id, watched_at) VALUES (?, 'x')", (a,))
+    conn.execute("INSERT INTO listing_day_notifications (company_id, notified_at) VALUES (?, 'x')", (a,))
+    db.add_subscriber(conn, "Friend", "f@x.com")
+    monkeypatch.setattr(db.config, "ALERT_TO", " Owner@X.com ")
+    for _ in range(3):
+        db.init_db(conn)
+    owner = db.get_owner(conn)
+    assert owner["email"] == "owner@x.com"
+    assert owner["id"] != db.get_subscriber_by_email(conn, "f@x.com")["id"]
+    assert db.get_watched_company_ids(conn, owner["id"]) == [a]
+    assert db.has_notified_listing_day(conn, owner["id"], a)
+    assert conn.execute("SELECT COUNT(*) AS n FROM subscriber_watches").fetchone()["n"] == 1
+
+
+def test_seed_copy_retried_if_marker_missing(conn, monkeypatch):
+    # A D1 call failed after the owner INSERT but before the copies: the
+    # owner row exists, the marker doesn't, and the old rows are still there.
+    a, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    conn.execute("INSERT INTO watched_companies (company_id, watched_at) VALUES (?, 'x')", (a,))
+    conn.execute("INSERT INTO listing_day_notifications (company_id, notified_at) VALUES (?, 'x')", (a,))
+    conn.execute(
+        "INSERT INTO subscribers (email, name, active, created_at) VALUES ('owner@x.com', 'Owner', 1, 'x')"
+    )
+    monkeypatch.setattr(db.config, "ALERT_TO", "owner@x.com")
+    db.init_db(conn)
+    owner = db.get_owner(conn)
+    assert db.get_watched_company_ids(conn, owner["id"]) == [a]
+    assert db.has_notified_listing_day(conn, owner["id"], a)
+    assert conn.execute("SELECT 1 FROM migrations WHERE name = 'owner_watch_copy'").fetchone()
+
+
+def test_seed_copy_not_rerun_after_marker(conn, monkeypatch):
+    a, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    conn.execute("INSERT INTO watched_companies (company_id, watched_at) VALUES (?, 'x')", (a,))
+    monkeypatch.setattr(db.config, "ALERT_TO", "owner@x.com")
+    db.init_db(conn)
+    owner = db.get_owner(conn)
+    db.remove_watch(conn, owner["id"], a)
+    db.init_db(conn)
+    assert db.get_watched_company_ids(conn, owner["id"]) == []
+
+
+def test_seed_skipped_when_alert_to_empty(conn):
+    db.init_db(conn)
+    assert db.list_subscribers(conn) == []
+    assert db.get_owner(conn) is None
+
+
+def test_add_subscriber_added_updated_reactivated(conn):
+    sid, status = db.add_subscriber(conn, "Friend", "f@x.com")
+    assert status == "added"
+    assert db.add_subscriber(conn, "Friendly", " F@X.com ") == (sid, "updated")
+    assert db.get_subscriber(conn, sid)["name"] == "Friendly"
+    db.deactivate_subscriber(conn, sid)
+    assert db.get_subscriber(conn, sid)["active"] == 0
+    assert db.get_subscriber(conn, sid)["unsubscribed_at"] is not None
+    assert db.get_active_subscribers(conn) == []
+    assert db.add_subscriber(conn, "Back", "f@x.com") == (sid, "reactivated")
+    row = db.get_subscriber(conn, sid)
+    assert row["active"] == 1 and row["unsubscribed_at"] is None and row["name"] == "Back"
+
+
+def test_get_companies_with_pending_listing_day_watchers_ignores_inactive_and_notified(conn):
+    a, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    b, _ = db._get_or_create_company(conn, "Beta Foods Ltd")
+    s1, _ = db.add_subscriber(conn, "One", "one@x.com")
+    s2, _ = db.add_subscriber(conn, "Two", "two@x.com")
+    assert db.get_companies_with_pending_listing_day_watchers(conn) == set()
+    db.add_watch(conn, s1, a)
+    db.add_watch(conn, s2, a)
+    db.add_watch(conn, s1, b)
+    assert db.get_companies_with_pending_listing_day_watchers(conn) == {a, b}
+    db.record_listing_day_notification(conn, s1, a)
+    assert db.get_companies_with_pending_listing_day_watchers(conn) == {a, b}
+    db.deactivate_subscriber(conn, s2)
+    assert db.get_companies_with_pending_listing_day_watchers(conn) == {b}
 
 
 def test_connect_returns_d1_connection_when_cloudflare_config_set(monkeypatch):

@@ -1,6 +1,8 @@
 import datetime
 import html
 
+import pytest
+
 from ipo_watcher import notifier
 
 ROWS = [
@@ -81,102 +83,135 @@ from unittest.mock import patch, MagicMock
 import requests
 
 
-def test_send_alert_returns_true_and_posts_to_resend(monkeypatch):
-    monkeypatch.setattr(notifier.config, "RESEND_API_KEY", "re_test_key", raising=False)
-    monkeypatch.setattr(notifier.config, "ALERT_FROM", "onboarding@resend.dev")
-    monkeypatch.setattr(notifier.config, "ALERT_TO", "me@example.com")
-
-    fake_response = MagicMock()
-    fake_response.raise_for_status = MagicMock()
-
-    with patch("ipo_watcher.notifier.requests.post", return_value=fake_response) as mock_post:
-        ok = notifier.send_alert(ROWS)
-
-    assert ok is True
-    mock_post.assert_called_once_with(
-        "https://api.resend.com/emails",
-        headers={"Authorization": "Bearer re_test_key"},
-        json={
-            "from": "onboarding@resend.dev",
-            "to": ["me@example.com"],
-            "subject": notifier.build_email_subject(ROWS),
-            "text": notifier.build_email_body(ROWS) + "\n" + notifier.CREDIT_TEXT,
-            "html": notifier.build_email_html(ROWS).replace("</body>", notifier._CREDIT_DIV + "</body>"),
-        },
-        timeout=30,
-    )
-    fake_response.raise_for_status.assert_called_once()
+def _cfg(monkeypatch, key="xkeysib-test", sender="owner@gmail.com"):
+    monkeypatch.setattr(notifier.config, "BREVO_API_KEY", key, raising=False)
+    monkeypatch.setattr(notifier.config, "ALERT_FROM", sender)
 
 
-def test_send_alert_returns_false_on_connection_error(monkeypatch):
-    monkeypatch.setattr(notifier.config, "RESEND_API_KEY", "re_test_key", raising=False)
-    monkeypatch.setattr(notifier.config, "ALERT_FROM", "onboarding@resend.dev")
-    monkeypatch.setattr(notifier.config, "ALERT_TO", "me@example.com")
-
-    with patch(
-        "ipo_watcher.notifier.requests.post",
-        side_effect=requests.exceptions.ConnectionError("boom"),
-    ):
-        ok = notifier.send_alert(ROWS)
-
-    assert ok is False
+def _resp(status=201):
+    r = MagicMock()
+    r.status_code = status
+    return r
 
 
-def test_send_alert_returns_false_on_non_2xx_response(monkeypatch):
-    monkeypatch.setattr(notifier.config, "RESEND_API_KEY", "re_test_key", raising=False)
-    monkeypatch.setattr(notifier.config, "ALERT_FROM", "onboarding@resend.dev")
-    monkeypatch.setattr(notifier.config, "ALERT_TO", "someone-else@example.com")
-
-    fake_response = MagicMock()
-    fake_response.raise_for_status.side_effect = requests.exceptions.HTTPError(
-        "403 Client Error: Forbidden"
-    )
-
-    with patch("ipo_watcher.notifier.requests.post", return_value=fake_response):
-        ok = notifier.send_alert(ROWS)
-
-    assert ok is False
+def _http_error(status, body_text="", message="", code="bad_request"):
+    r = MagicMock()
+    r.status_code = status
+    r.text = body_text
+    r.json.return_value = {"code": code, "message": message}
+    r.raise_for_status.side_effect = requests.exceptions.HTTPError(f"{status} error", response=r)
+    return r
 
 
-def test_send_email_logs_resend_response_body_on_http_error(monkeypatch, caplog):
-    monkeypatch.setattr(notifier.config, "RESEND_API_KEY", "re_test_key", raising=False)
-    monkeypatch.setattr(notifier.config, "ALERT_FROM", "onboarding@resend.dev")
-    monkeypatch.setattr(notifier.config, "ALERT_TO", "someone-else@example.com")
-
-    fake_response = MagicMock()
-    fake_response.text = '{"message": "You can only send testing emails to your own email address"}'
-    http_error = requests.exceptions.HTTPError("403 Client Error: Forbidden")
-    http_error.response = fake_response
-    fake_response.raise_for_status.side_effect = http_error
-
-    with patch("ipo_watcher.notifier.requests.post", return_value=fake_response):
-        with caplog.at_level("WARNING"):
-            ok = notifier.send_alert(ROWS)
-
-    assert ok is False
-    assert "own email address" in caplog.text
+def test_send_email_posts_to_brevo(monkeypatch):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", return_value=_resp(201)) as mock_post:
+        out = notifier._send_email("a@x.com", "S", "t", "<html><body>h</body></html>")
+    assert out == notifier.SENT
+    assert mock_post.call_args[0][0] == "https://api.brevo.com/v3/smtp/email"
+    kw = mock_post.call_args[1]
+    assert kw["headers"]["api-key"] == "xkeysib-test"
+    assert kw["json"]["sender"] == {"name": "IPO Watcher", "email": "owner@gmail.com"}
+    assert kw["json"]["to"] == [{"email": "a@x.com"}]
+    assert kw["json"]["subject"] == "S"
+    assert notifier.CREDIT_TEXT in kw["json"]["textContent"]
+    assert "headers" not in kw["json"]
 
 
-def test_send_email_logs_without_response_body_on_connection_error(monkeypatch, caplog):
-    monkeypatch.setattr(notifier.config, "RESEND_API_KEY", "re_test_key", raising=False)
-    monkeypatch.setattr(notifier.config, "ALERT_FROM", "onboarding@resend.dev")
-    monkeypatch.setattr(notifier.config, "ALERT_TO", "me@example.com")
-
-    with patch(
-        "ipo_watcher.notifier.requests.post",
-        side_effect=requests.exceptions.ConnectionError("boom"),
-    ):
-        with caplog.at_level("WARNING"):
-            ok = notifier.send_alert(ROWS)
-
-    assert ok is False
-    assert "Resend send failed" in caplog.text
+def test_send_email_4xx_is_permanent(monkeypatch):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", return_value=_http_error(400)):
+        assert notifier._send_email("a@x.com", "S", "t", "<p>h</p>") == notifier.PERMANENT
 
 
-def test_send_alert_returns_true_and_sends_nothing_when_no_rows():
+@pytest.mark.parametrize("status", [401, 402, 403])
+def test_send_email_account_level_status_is_transient(monkeypatch, status):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", return_value=_http_error(status)):
+        assert notifier._send_email("a@x.com", "S", "t", "<p>h</p>") == notifier.TRANSIENT
+
+
+def test_send_email_400_with_account_code_is_transient(monkeypatch):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", return_value=_http_error(400, code="not_enough_credits")):
+        assert notifier._send_email("a@x.com", "S", "t", "<p>h</p>") == notifier.TRANSIENT
+
+
+def test_send_email_429_is_transient(monkeypatch):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", return_value=_http_error(429)):
+        assert notifier._send_email("a@x.com", "S", "t", "<p>h</p>") == notifier.TRANSIENT
+
+
+def test_send_email_5xx_is_transient(monkeypatch):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", return_value=_http_error(503)):
+        assert notifier._send_email("a@x.com", "S", "t", "<p>h</p>") == notifier.TRANSIENT
+
+
+def test_send_email_connection_error_is_transient(monkeypatch):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", side_effect=requests.ConnectionError("boom")):
+        assert notifier._send_email("a@x.com", "S", "t", "<p>h</p>") == notifier.TRANSIENT
+
+
+def test_send_email_missing_key_is_transient_without_network(monkeypatch):
+    for key, sender in (("", "owner@gmail.com"), ("xkeysib-test", "")):
+        _cfg(monkeypatch, key, sender)
+        with patch("ipo_watcher.notifier.requests.post") as mock_post:
+            assert notifier._send_email("a@x.com", "S", "t", "<p>h</p>") == notifier.TRANSIENT
+        mock_post.assert_not_called()
+
+
+def test_send_email_failure_log_never_contains_recipient(monkeypatch, caplog):
+    _cfg(monkeypatch)
+    err = _http_error(400, body_text="bad a@x.com", message="invalid a@x.com")
+    with patch("ipo_watcher.notifier.requests.post", return_value=err):
+        with caplog.at_level("DEBUG"):
+            notifier._send_email("a@x.com", "S", "t", "<p>h</p>")
+    assert "Brevo send failed" in caplog.text
+    assert "a@x.com" not in caplog.text
+
+
+def test_send_email_adds_unsubscribe_footer_and_headers(monkeypatch):
+    _cfg(monkeypatch)
+    url = "https://w.dev/unsubscribe?subscriber_id=7&sig=x"
+    with patch("ipo_watcher.notifier.requests.post", return_value=_resp()) as mock_post:
+        notifier._send_email("a@x.com", "S", "t", "<html><body>h</body></html>", unsubscribe_url=url)
+    j = mock_post.call_args[1]["json"]
+    assert j["headers"] == {
+        "List-Unsubscribe": f"<{url}>",
+        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+    }
+    assert f"Stop these emails: {url}" in j["textContent"]
+    assert html.escape(url) in j["htmlContent"]
+
+
+def test_send_email_appends_credit_line(monkeypatch):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", return_value=_resp()) as mock_post:
+        notifier.send_alert("a@x.com", ROWS)
+    j = mock_post.call_args[1]["json"]
+    assert j["textContent"].endswith(notifier.CREDIT_TEXT)
+    assert j["htmlContent"].index(notifier.CREDIT_HTML) < j["htmlContent"].index("</body>")
+
+
+def test_send_email_puts_footer_inside_the_card(monkeypatch):
+    _cfg(monkeypatch)
+    url = "https://w.dev/unsubscribe?subscriber_id=7&sig=x"
+    with patch("ipo_watcher.notifier.requests.post", return_value=_resp()) as mock_post:
+        notifier.send_alert("a@x.com", ROWS, url)
+    body = mock_post.call_args[1]["json"]["htmlContent"]
+    card_close = body.index("    </div>\n  </body>")
+    assert body.index(notifier.CREDIT_HTML) < card_close
+    assert body.index(html.escape(url)) < card_close
+    assert body.count(notifier.CREDIT_HTML) == 1
+    assert "<!--footer-->" not in body
+
+
+def test_send_alert_empty_rows_returns_sent_without_post():
     with patch("ipo_watcher.notifier.requests.post") as mock_post:
-        ok = notifier.send_alert([])
-    assert ok is True
+        assert notifier.send_alert("a@x.com", []) == notifier.SENT
     mock_post.assert_not_called()
 
 
@@ -264,8 +299,8 @@ def test_build_listing_day_body_falls_back_when_gain_missing():
 
 def test_send_listing_day_alert_returns_true_and_sends_nothing_when_no_rows():
     with patch("ipo_watcher.notifier.requests.post") as mock_post:
-        ok = notifier.send_listing_day_alert([])
-    assert ok is True
+        ok = notifier.send_listing_day_alert("a@x.com", [])
+    assert ok == notifier.SENT
     mock_post.assert_not_called()
 
 
@@ -331,8 +366,8 @@ def test_build_watch_digest_html_includes_unwatch_link_when_present():
 
 def test_send_watch_digest_email_returns_true_and_sends_nothing_when_no_rows():
     with patch("ipo_watcher.notifier.requests.post") as mock_post:
-        ok = notifier.send_watch_digest_email([])
-    assert ok is True
+        ok = notifier.send_watch_digest_email("a@x.com", [])
+    assert ok == notifier.SENT
     mock_post.assert_not_called()
 
 
@@ -342,37 +377,33 @@ def test_build_watch_rejected_subject_and_body():
     assert body == "Acme Robotics Ltd can't be watched: it's already listed.\n"
 
 
-def test_send_watch_rejected_email_posts_to_resend(monkeypatch):
-    monkeypatch.setattr(notifier.config, "RESEND_API_KEY", "re_test_key", raising=False)
-    monkeypatch.setattr(notifier.config, "ALERT_FROM", "onboarding@resend.dev")
-    monkeypatch.setattr(notifier.config, "ALERT_TO", "me@example.com")
+def test_send_watch_rejected_email_posts_to_brevo(monkeypatch):
+    _cfg(monkeypatch)
     fake_response = MagicMock()
-    fake_response.raise_for_status = MagicMock()
+    fake_response.status_code = 201
     with patch("ipo_watcher.notifier.requests.post", return_value=fake_response) as mock_post:
-        ok = notifier.send_watch_rejected_email("Acme Robotics Ltd", "it's already listed")
-    assert ok is True
+        ok = notifier.send_watch_rejected_email("a@x.com", "Acme Robotics Ltd", "it's already listed")
+    assert ok == notifier.SENT
     mock_post.assert_called_once()
 
 
 def test_send_application_open_alert_returns_true_and_sends_nothing_when_no_rows():
     with patch("ipo_watcher.notifier.requests.post") as mock_post:
-        ok = notifier.send_application_open_alert([])
-    assert ok is True
+        ok = notifier.send_application_open_alert("a@x.com", [])
+    assert ok == notifier.SENT
     mock_post.assert_not_called()
 
 
-def test_send_application_open_alert_posts_to_resend(monkeypatch):
-    monkeypatch.setattr(notifier.config, "RESEND_API_KEY", "re_test_key", raising=False)
-    monkeypatch.setattr(notifier.config, "ALERT_FROM", "onboarding@resend.dev")
-    monkeypatch.setattr(notifier.config, "ALERT_TO", "me@example.com")
+def test_send_application_open_alert_posts_to_brevo(monkeypatch):
+    _cfg(monkeypatch)
 
     fake_response = MagicMock()
-    fake_response.raise_for_status = MagicMock()
+    fake_response.status_code = 201
 
     with patch("ipo_watcher.notifier.requests.post", return_value=fake_response) as mock_post:
-        ok = notifier.send_application_open_alert(APPLICATION_OPEN_ROWS)
+        ok = notifier.send_application_open_alert("a@x.com", APPLICATION_OPEN_ROWS)
 
-    assert ok is True
+    assert ok == notifier.SENT
     mock_post.assert_called_once()
 
 
@@ -395,28 +426,25 @@ def test_threshold_alert_body_contains_crossing_figures_and_final():
     assert notifier.CREDIT_TEXT not in body and "ipoguru" not in page
 
 
-def test_send_email_appends_credit_line():
-    with patch("ipo_watcher.notifier.requests.post") as mock_post:
-        notifier._send_email("s", "plain", "<html><body><p>x</p></body></html>")
-    sent = mock_post.call_args.kwargs["json"]
-    assert sent["text"].endswith(notifier.CREDIT_TEXT)
-    assert sent["html"].index('href="https://www.ipoguru.in"') < sent["html"].index("</body>")
-    with patch("ipo_watcher.notifier.requests.post") as mock_post:
-        notifier._send_email("s", "plain", "<p>no body tag</p>")
-    assert notifier.CREDIT_HTML in mock_post.call_args.kwargs["json"]["html"]
+def test_send_email_credit_line_without_body_tag(monkeypatch):
+    _cfg(monkeypatch)
+    with patch("ipo_watcher.notifier.requests.post", return_value=_resp()) as mock_post:
+        notifier._send_email("a@x.com", "s", "plain", "<p>no body tag</p>")
+    assert notifier.CREDIT_HTML in mock_post.call_args.kwargs["json"]["htmlContent"]
 
 
-def test_threshold_email_posted_text_has_credit_exactly_once():
+def test_threshold_email_posted_text_has_credit_exactly_once(monkeypatch):
+    _cfg(monkeypatch)
     rows = [{
         "company_name": "Acme Ltd", "crossed": ["QIB crossed 100×"],
         "qib_times": 142.3, "nii_times": 61.0, "retail_times": 18.4, "total_times": 74.9,
         "close_date": "2026-12-29", "is_final": False,
     }]
     with patch("ipo_watcher.notifier.requests.post") as mock_post:
-        notifier.send_subscription_threshold_alert(rows)
+        notifier.send_subscription_threshold_alert("a@x.com", rows)
     sent = mock_post.call_args.kwargs["json"]
-    assert sent["text"].count(notifier.CREDIT_TEXT) == 1
-    assert sent["html"].count("IPO Data By IPO Guru") == 1
+    assert sent["textContent"].count(notifier.CREDIT_TEXT) == 1
+    assert sent["htmlContent"].count("IPO Data By IPO Guru") == 1
 
 
 def test_threshold_line_without_close_date_says_not_yet_announced():
@@ -453,3 +481,17 @@ def test_threshold_body_has_no_trailing_blank_lines():
     }]
     body = notifier.build_subscription_threshold_body(rows)
     assert body.endswith("\n") and not body.endswith("\n\n")
+
+
+def test_welcome_email_content(monkeypatch):
+    calls = []
+    monkeypatch.setattr(notifier, "_send_email", lambda *a, **k: calls.append((a, k)) or notifier.SENT)
+    assert notifier.send_welcome_email("f@x.com", "Priya", "Monson", "https://w/u") == notifier.SENT
+    (to, subject, text, html_body, *rest), kw = calls[0]
+    unsub = rest[0] if rest else kw["unsubscribe_url"]
+    assert to == "f@x.com"
+    assert subject == "IPO Watcher: Monson added you to IPO alerts"
+    for body in (text, html_body):
+        for phrase in ("Hi Priya", "new SEBI filings", "opens for bidding", "QIB", "Watch this IPO", "spam", "not spam"):
+            assert phrase in body
+    assert unsub == "https://w/u"

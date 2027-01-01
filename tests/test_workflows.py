@@ -47,7 +47,7 @@ def test_collector_workflow_secret_names_match_config():
     step = _find_step(wf, lambda s: "ipo_watcher.run" in s.get("run", ""))
     env = step.get("env", {})
     assert set(env.keys()) == {
-        "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO",
+        "BREVO_API_KEY", "ALERT_FROM", "ALERT_TO",
         "WATCH_LINK_SECRET", "WATCH_WORKER_URL",
         "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID", "CLOUDFLARE_API_TOKEN",
     }
@@ -90,7 +90,7 @@ def test_poller_workflow_secret_names_match_config():
     step = _find_step(wf, lambda s: "ipo_watcher.gmp_source" in s.get("run", ""))
     env = step.get("env", {})
     assert set(env.keys()) == {
-        "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO", "IPO_GURU_API_KEY",
+        "BREVO_API_KEY", "ALERT_FROM", "ALERT_TO", "IPO_GURU_API_KEY",
         "WATCH_LINK_SECRET", "WATCH_WORKER_URL",
         "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID", "CLOUDFLARE_API_TOKEN",
     }
@@ -148,7 +148,12 @@ def test_poller_workflow_no_longer_commits_a_database_file():
 
 def test_watch_requests_workflow_triggers_on_repository_dispatch():
     wf = _load("watch-requests.yml")
-    assert set(wf["on"]["repository_dispatch"]["types"]) == {"watch-ipo", "unwatch-ipo"}
+    assert wf["on"]["repository_dispatch"]["types"] == ["watch-ipo", "unwatch-ipo", "unsubscribe"]
+
+
+def test_watch_requests_workflow_triggers_on_unsubscribe():
+    wf = _load("watch-requests.yml")
+    assert "unsubscribe" in wf["on"]["repository_dispatch"]["types"]
 
 
 def test_watch_requests_workflow_shares_db_write_concurrency_group():
@@ -161,8 +166,18 @@ def test_watch_requests_workflow_shares_db_write_concurrency_group():
 def test_watch_requests_workflow_runs_watch_handler_with_event_args():
     wf = _load("watch-requests.yml")
     step = _find_step(wf, lambda s: "ipo_watcher.watch_handler" in s.get("run", ""))
-    assert "github.event.action" in step["run"]
-    assert "github.event.client_payload.company_id" in step["run"]
+    assert '"$EVENT_ACTION"' in step["run"]
+    assert '"$COMPANY_ID"' in step["run"]
+    assert '"$SUBSCRIBER_ID"' in step["run"]
+
+
+def test_watch_requests_workflow_passes_payload_via_env_not_inline():
+    wf = _load("watch-requests.yml")
+    step = _find_step(wf, lambda s: "ipo_watcher.watch_handler" in s.get("run", ""))
+    assert "${{" not in step["run"]
+    assert step["env"]["EVENT_ACTION"] == "${{ github.event.action }}"
+    assert step["env"]["COMPANY_ID"] == "${{ github.event.client_payload.company_id }}"
+    assert step["env"]["SUBSCRIBER_ID"] == "${{ github.event.client_payload.subscriber_id }}"
 
 
 def test_watch_requests_workflow_no_longer_commits_a_database_file():
@@ -175,10 +190,16 @@ def test_watch_requests_workflow_no_longer_commits_a_database_file():
 def test_watch_requests_workflow_secret_names_match_config():
     wf = _load("watch-requests.yml")
     step = _find_step(wf, lambda s: "ipo_watcher.watch_handler" in s.get("run", ""))
-    env = step.get("env", {})
+    payload_vars = {"EVENT_ACTION", "COMPANY_ID", "SUBSCRIBER_ID"}
+    env = {k: v for k, v in step.get("env", {}).items() if k not in payload_vars}
     assert set(env.keys()) == {
-        "RESEND_API_KEY", "ALERT_FROM", "ALERT_TO",
+        "BREVO_API_KEY", "ALERT_FROM", "ALERT_TO",
         "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_D1_DATABASE_ID", "CLOUDFLARE_API_TOKEN",
     }
     for value in env.values():
         assert value.startswith("${{ secrets.")
+
+
+def test_no_workflow_env_mentions_resend():
+    for name in ("sebi-collector.yml", "gmp-poller.yml", "watch-requests.yml"):
+        assert "RESEND_API_KEY" not in (Path(__file__).parent.parent / ".github" / "workflows" / name).read_text()

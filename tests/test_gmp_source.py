@@ -19,7 +19,8 @@ FIXTURE = Path(__file__).parent / "fixtures" / "ipo_guru_v3_mainboard_ipos.json"
 
 
 @pytest.fixture
-def conn():
+def conn(monkeypatch):
+    monkeypatch.setattr(db.config, "ALERT_TO", "owner@x.com")
     c = db.connect(":memory:")
     db.init_db(c)
     yield c
@@ -29,6 +30,10 @@ def conn():
 @pytest.fixture(autouse=True)
 def _default_api_key(monkeypatch):
     monkeypatch.setattr("ipo_watcher.gmp_source.config.IPO_GURU_API_KEY", "test-key-123")
+
+
+def _owner(conn):
+    return db.get_owner(conn)["id"]
 
 
 def _envelope(entries):
@@ -277,7 +282,7 @@ LISTED = {
 
 def test_poll_flags_listed_today_for_watched_company_with_price(conn):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.add_watch(conn, company_id)
+    db.add_watch(conn, _owner(conn), company_id)
     assert _run_poll(conn, [LISTED])["listed_today"] == [{
         "company_id": company_id, "company_name": "Acme Robotics Ltd",
         "listing_price": 145.5, "listing_gain_pct": 21.3, "listing_date": None,
@@ -292,7 +297,7 @@ def test_poll_does_not_flag_unwatched_company_as_listed_today(conn):
 
 def test_poll_waits_for_listing_price_before_flagging(conn):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.add_watch(conn, company_id)
+    db.add_watch(conn, _owner(conn), company_id)
     no_price = {"name": "Acme Robotics Ltd", "status": "listed"}
     assert _run_poll(conn, [no_price])["listed_today"] == []
     assert [r["company_id"] for r in _run_poll(conn, [LISTED])["listed_today"]] == [company_id]
@@ -300,7 +305,7 @@ def test_poll_waits_for_listing_price_before_flagging(conn):
 
 def test_poll_requires_listed_status_for_listing_day(conn):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.add_watch(conn, company_id)
+    db.add_watch(conn, _owner(conn), company_id)
     assert _run_poll(conn, [{**LISTED, "status": "closed"}])["listed_today"] == []
     assert _run_poll(conn, [{**LISTED, "status": "withdrawn"}])["listed_today"] == []
     assert _run_poll(conn, [{**LISTED, "status": None}])["listed_today"] == []
@@ -308,15 +313,37 @@ def test_poll_requires_listed_status_for_listing_day(conn):
 
 def test_poll_does_not_reflag_once_listing_day_notified(conn):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.add_watch(conn, company_id)
-    db.record_listing_day_notification(conn, company_id)
+    db.add_watch(conn, _owner(conn), company_id)
+    db.record_listing_day_notification(conn, _owner(conn), company_id)
     assert _run_poll(conn, [LISTED])["listed_today"] == []
 
 
 def test_poll_does_not_duplicate_listed_today_for_two_entries_in_one_response(conn):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.add_watch(conn, company_id)
+    db.add_watch(conn, _owner(conn), company_id)
     assert len(_run_poll(conn, [LISTED, LISTED])["listed_today"]) == 1
+
+
+def test_poll_does_not_flag_listed_today_when_only_inactive_subscriber_watches(conn):
+    company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    friend, _ = db.add_subscriber(conn, "Friend", "friend@x.com")
+    db.add_watch(conn, friend, company_id)
+    db.deactivate_subscriber(conn, friend)
+    assert _run_poll(conn, [LISTED])["listed_today"] == []
+
+
+def test_poll_checks_pending_listing_day_watchers_once_per_poll(conn):
+    a, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
+    b, _ = db._get_or_create_company(conn, "Beta Foods Ltd")
+    db.add_watch(conn, _owner(conn), a)
+    db.add_watch(conn, _owner(conn), b)
+    with patch.object(
+        db, "get_companies_with_pending_listing_day_watchers",
+        wraps=db.get_companies_with_pending_listing_day_watchers,
+    ) as spy:
+        rows = _run_poll(conn, [LISTED, {**LISTED, "name": "Beta Foods Ltd"}])["listed_today"]
+    assert [r["company_id"] for r in rows] == [a, b]
+    assert spy.call_count == 1
 
 
 def test_poll_skips_cleanly_when_api_key_missing(conn, monkeypatch):
@@ -447,7 +474,7 @@ def test_main_calls_send_application_open_alerts_with_conn(tmp_path, monkeypatch
     assert len(args) == 2  # (conn, rows) — not just (rows,)
 
 
-def test_main_sends_listing_day_alert_and_records_notification(tmp_path, monkeypatch):
+def test_main_sends_listing_day_alert_via_run(tmp_path, monkeypatch):
     db_path = str(tmp_path / "main_listed.db")
     monkeypatch.setattr(gmp_source.config, "DB_PATH", db_path)
     setup_conn = db.connect(db_path)
@@ -468,11 +495,21 @@ def test_main_sends_listing_day_alert_and_records_notification(tmp_path, monkeyp
          patch("ipo_watcher.run.send_subscription_threshold_alerts", return_value=True), \
          patch("ipo_watcher.run.send_watch_digest", return_value=True):
         ok = gmp_source.main()
-    mock_listed_send.assert_called_once_with(poll_result["listed_today"])
+    assert mock_listed_send.call_args[0][1] == poll_result["listed_today"]
     assert ok is True
-    verify_conn = db.connect(db_path)
-    assert db.has_notified_listing_day(verify_conn, company_id) is True
-    verify_conn.close()
+
+
+def test_main_returns_false_when_listing_day_send_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(gmp_source.config, "DB_PATH", str(tmp_path / "main_listed_fail.db"))
+    poll_result = {
+        "matched": 1, "unmatched": 0, "skipped_errors": 0, "failed": False, "opens_today": [],
+        "listed_today": [{"company_id": 1, "company_name": "Acme Robotics Ltd", "listing_price": 145.5}],
+    }
+    with patch("ipo_watcher.gmp_source.poll_gmp_snapshots", return_value=poll_result), \
+         patch("ipo_watcher.run.send_listing_day_alerts", return_value=False), \
+         patch("ipo_watcher.run.send_subscription_threshold_alerts", return_value=True), \
+         patch("ipo_watcher.run.send_watch_digest", return_value=True):
+        assert gmp_source.main() is False
 
 
 def test_main_calls_send_watch_digest(tmp_path, monkeypatch):
@@ -503,7 +540,7 @@ def test_main_does_not_call_application_open_alerts_when_nothing_opened_today(tm
 
 def test_poll_listed_row_carries_listing_date(conn):
     company_id, _ = db._get_or_create_company(conn, "Acme Robotics Ltd")
-    db.add_watch(conn, company_id)
+    db.add_watch(conn, _owner(conn), company_id)
     rows = _run_poll(conn, [{**LISTED, "listing_date": "2026-12-18"}])["listed_today"]
     assert rows[0]["listing_date"] == "2026-12-18"
 

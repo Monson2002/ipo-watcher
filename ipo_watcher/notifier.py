@@ -15,6 +15,7 @@ _HTML_WRAPPER = """<!doctype html>
       <h2 style="margin:0 0 4px;color:#111827;font-size:20px;">IPO Watcher</h2>
       <p style="margin:0 0 16px;color:#6b7280;font-size:13px;">{subtitle}</p>
       {cards}
+      <!--footer-->
     </div>
   </body>
 </html>"""
@@ -79,42 +80,86 @@ def build_email_html(rows):
     return _HTML_WRAPPER.format(subtitle=subtitle, cards="".join(cards))
 
 
-def _send_email(subject, text_body, html_body):
+SENT = "sent"
+PERMANENT = "permanent"  # the recipient/request will never succeed; do not retry
+TRANSIENT = "transient"  # retry on a later run
+
+_ACCOUNT_CODES = {"unauthorized", "permission_denied", "not_enough_credits"}
+BREVO_URL = "https://api.brevo.com/v3/smtp/email"
+
+
+def _send_email(to_email, subject, text_body, html_body, unsubscribe_url=None):
+    """Sends one email via Brevo. Returns SENT, PERMANENT (4xx other than
+    429 and account-level 401/402/403: bad address, rejected request) or
+    TRANSIENT (429, 5xx, network error, or missing config). Never logs the
+    recipient address."""
+    if not config.BREVO_API_KEY or not config.ALERT_FROM:
+        log.error("Brevo send skipped: BREVO_API_KEY or ALERT_FROM is not configured")
+        return TRANSIENT
+    footer_html = ""
+    if unsubscribe_url:
+        text_body = text_body + f"\n\nStop these emails: {unsubscribe_url}"
+        footer_html = (
+            '<div style="font-size:12px;color:#9ca3af;margin-top:16px;">'
+            f'<a href="{html.escape(unsubscribe_url)}">Stop these emails</a></div>'
+        )
     text_body = text_body + "\n" + CREDIT_TEXT
-    if "</body>" in html_body:
-        html_body = html_body.replace("</body>", _CREDIT_DIV + "</body>", 1)
+    footer_html += _CREDIT_DIV
+    if "<!--footer-->" in html_body:
+        html_body = html_body.replace("<!--footer-->", footer_html, 1)
+    elif "</body>" in html_body:
+        html_body = html_body.replace("</body>", footer_html + "</body>", 1)
     else:
-        html_body += _CREDIT_DIV
+        html_body += footer_html
+    payload = {
+        "sender": {"name": "IPO Watcher", "email": config.ALERT_FROM},
+        "to": [{"email": to_email}],
+        "subject": subject,
+        "textContent": text_body,
+        "htmlContent": html_body,
+    }
+    if unsubscribe_url:
+        payload["headers"] = {
+            "List-Unsubscribe": f"<{unsubscribe_url}>",
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        }
     try:
         response = requests.post(
-            "https://api.resend.com/emails",
-            headers={"Authorization": f"Bearer {config.RESEND_API_KEY}"},
-            json={
-                "from": config.ALERT_FROM,
-                "to": [config.ALERT_TO],
-                "subject": subject,
-                "text": text_body,
-                "html": html_body,
-            },
+            BREVO_URL,
+            headers={"api-key": config.BREVO_API_KEY, "accept": "application/json"},
+            json=payload,
             timeout=30,
         )
         response.raise_for_status()
-        return True
+        return SENT
     except requests.RequestException as exc:
         response = getattr(exc, "response", None)
-        detail = f" - {response.text}" if response is not None else ""
-        log.warning("Resend send failed: %s%s", exc, detail)
-        return False
+        status = getattr(response, "status_code", None)
+        code = None
+        if response is not None:
+            try:
+                code = response.json().get("code")
+            except (ValueError, AttributeError):
+                pass
+        # Only status and Brevo's error code: message text can echo the address.
+        log.warning("Brevo send failed: status=%s code=%s", status, code)
+        # Account-level refusals hit every recipient at once: retry, never "done".
+        if status in (401, 402, 403) or code in _ACCOUNT_CODES:
+            return TRANSIENT
+        if status is not None and 400 <= status < 500 and status != 429:
+            return PERMANENT
+        return TRANSIENT
 
 
-def send_alert(rows):
-    """Sends one batched email for all rows. Returns True on success, False
-    on any send failure — caller decides whether to retry (by not marking
-    these filings as notified)."""
+def send_alert(to_email, rows, unsubscribe_url=None):
+    """Sends one batched email for all rows. Returns SENT, PERMANENT or
+    TRANSIENT; the caller retries (by not marking these filings as
+    notified) only on TRANSIENT."""
     if not rows:
-        return True
+        return SENT
     return _send_email(
-        build_email_subject(rows), build_email_body(rows), build_email_html(rows)
+        to_email, build_email_subject(rows), build_email_body(rows), build_email_html(rows),
+        unsubscribe_url,
     )
 
 
@@ -153,15 +198,17 @@ def build_application_open_html(rows):
     return _HTML_WRAPPER.format(subtitle=subtitle, cards="".join(cards))
 
 
-def send_application_open_alert(rows):
+def send_application_open_alert(to_email, rows, unsubscribe_url=None):
     """Sends one batched email for all application-window-opens-today
-    rows. Same True/False-on-failure contract as send_alert."""
+    rows. Same outcome contract as send_alert."""
     if not rows:
-        return True
+        return SENT
     return _send_email(
+        to_email,
         build_application_open_subject(rows),
         build_application_open_body(rows),
         build_application_open_html(rows),
+        unsubscribe_url,
     )
 
 
@@ -204,10 +251,10 @@ def build_listing_day_html(rows):
     return _HTML_WRAPPER.format(subtitle=subtitle, cards="".join(cards))
 
 
-def send_listing_day_alert(rows):
+def send_listing_day_alert(to_email, rows, unsubscribe_url=None):
     if not rows:
-        return True
-    return _send_email(build_listing_day_subject(rows), build_listing_day_body(rows), build_listing_day_html(rows))
+        return SENT
+    return _send_email(to_email, build_listing_day_subject(rows), build_listing_day_body(rows), build_listing_day_html(rows), unsubscribe_url)
 
 
 def build_watch_digest_subject(rows):
@@ -257,10 +304,10 @@ def build_watch_digest_html(rows):
     return _HTML_WRAPPER.format(subtitle=subtitle, cards="".join(cards))
 
 
-def send_watch_digest_email(rows):
+def send_watch_digest_email(to_email, rows, unsubscribe_url=None):
     if not rows:
-        return True
-    return _send_email(build_watch_digest_subject(rows), build_watch_digest_body(rows), build_watch_digest_html(rows))
+        return SENT
+    return _send_email(to_email, build_watch_digest_subject(rows), build_watch_digest_body(rows), build_watch_digest_html(rows), unsubscribe_url)
 
 
 def build_watch_rejected_subject(company_name):
@@ -282,11 +329,13 @@ def build_watch_rejected_html(company_name, reason):
     )
 
 
-def send_watch_rejected_email(company_name, reason):
+def send_watch_rejected_email(to_email, company_name, reason, unsubscribe_url=None):
     return _send_email(
+        to_email,
         build_watch_rejected_subject(company_name),
         build_watch_rejected_body(company_name, reason),
         build_watch_rejected_html(company_name, reason),
+        unsubscribe_url,
     )
 
 
@@ -339,12 +388,59 @@ def build_subscription_threshold_html(rows):
     return _HTML_WRAPPER.format(subtitle=subtitle, cards="".join(cards))
 
 
-def send_subscription_threshold_alert(rows):
-    """One batched email. Same True/False-on-failure contract as send_alert."""
+def send_subscription_threshold_alert(to_email, rows, unsubscribe_url=None):
+    """One batched email. Same outcome contract as send_alert."""
     if not rows:
-        return True
+        return SENT
     return _send_email(
+        to_email,
         build_subscription_threshold_subject(rows),
         build_subscription_threshold_body(rows),
         build_subscription_threshold_html(rows),
+        unsubscribe_url,
+    )
+
+
+def build_welcome_subject(owner_name):
+    return f"IPO Watcher: {owner_name} added you to IPO alerts"
+
+
+_WELCOME_POINTS = [
+    "new SEBI filings (DRHP, RHP and addenda) as they appear",
+    "the day an IPO opens for bidding",
+    "alerts when QIB or total subscription crosses a big level (for example 50x or 100x)",
+    'a "Watch this IPO" link in each email, for a daily update and the listing-day price on the ones you pick',
+]
+
+
+def build_welcome_body(name, owner_name):
+    points = "\n".join(f"- {p}" for p in _WELCOME_POINTS)
+    return (
+        f"Hi {name},\n\n{owner_name} added you to IPO Watcher. You will get:\n{points}\n\n"
+        "These emails may land in spam at first. If they do, please mark them as "
+        '"not spam" so the next ones reach your inbox.\n'
+    )
+
+
+def build_welcome_html(name, owner_name):
+    items = "".join(f'<li style="margin:4px 0;">{html.escape(p)}</li>' for p in _WELCOME_POINTS)
+    return _HTML_WRAPPER.format(
+        subtitle="Welcome",
+        cards=f"""
+      <div style="padding:16px 0;font-size:14px;color:#374151;">
+        <p>Hi {html.escape(name)},</p>
+        <p>{html.escape(owner_name)} added you to IPO Watcher. You will get:</p>
+        <ul>{items}</ul>
+        <p>These emails may land in spam at first. If they do, please mark them as "not spam" so the next ones reach your inbox.</p>
+      </div>""",
+    )
+
+
+def send_welcome_email(to_email, name, owner_name, unsubscribe_url=None):
+    return _send_email(
+        to_email,
+        build_welcome_subject(owner_name),
+        build_welcome_body(name, owner_name),
+        build_welcome_html(name, owner_name),
+        unsubscribe_url,
     )

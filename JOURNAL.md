@@ -892,3 +892,63 @@ happened and why*, not the technical detail.
   checks drop a "closed" IPO a week after close. The threshold email lost its
   trailing blank line. Withdrawn IPOs get no "opens today" alert, and upcoming IPOs
   with no open date are left out of the digest. 255 tests, all green.
+
+## 2027-01-01 — planning multiple subscribers (friends and family)
+
+- Want friends and family on the alerts, each with their own watch list, added by
+  me, no sign-up page. Wrote the spec:
+  `docs/superpowers/specs/2027-01-01-multi-subscriber-design.md`.
+- The blocker was email, not code. I have no domain, and Resend without a verified
+  domain only delivers to my own address. Picked Brevo's free plan (300/day, no domain).
+  The costs: a Brevo-rewritten sender address, early emails possibly in spam, and a
+  "Sent with Brevo" footer. Telegram was the runner-up.
+- The repo is public, so Actions inputs and logs are public. Friends' emails must never go
+  through a workflow. People get added with a local command that writes straight
+  to D1. Links and dispatches carry only a numeric subscriber id.
+- A reviewer pass turned up the sharp edges, now settled in the spec:
+  - One bad address mustn't make everyone get the same email on every poll, so
+    permanent send failures count as done.
+  - Unsubscribe needs a confirm button, because mail scanners follow links.
+  - The owner is found by email, not by lowest id.
+  - Nothing gets marked as sent when there are zero subscribers.
+- Checked IPO Guru's API terms. The free plan is "personal and evaluation use, with attribution".
+  "Redistribution" needs the paid Business plan by written agreement. Emailing friends and family
+  isn't covered either way. Emailed info@ipoguru.in asking if it's OK on the free plan,
+  and I'm waiting on their reply. I can build in the meantime, but I won't add anyone until they say yes.
+- Added a welcome email to the spec, sent by the add command.
+- Built it the same day: four tasks, with a fresh review after each and a whole-branch review at the end.
+  - Email moved to Brevo, and each send now reports sent, permanent (a bad address) or
+    temporary failure.
+  - Added a subscribers table. I'm seeded from ALERT_TO, and my old watches moved over.
+  - Watches, digests and listing-day emails are now per person. Every email has that person's
+    own signed links and an unsubscribe link.
+  - The Worker shows a confirm page before unsubscribing.
+  - Added a local `subscribers add/remove/list` command with a welcome email.
+- The final review caught a real trap: Brevo's "bad key" and "out of credits" errors (401/402/403)
+  looked like bad-address errors, so every alert would have been marked sent with nobody
+  getting it. Those are retried now, and if every recipient fails at once nothing is marked sent.
+  It also caught the add command quietly writing to a local test DB when the D1 variables
+  were missing. It now refuses unless `--local` is passed. Welcome emails said "Owner added you",
+  so add now asks me to set my name first. 302 Python tests and 7 Worker tests pass, all staged.
+- Then fixed all the leftover minors, 15 of them:
+  - The one-time move of my old watches is now tracked by a `migrations` marker, so a
+    half-failed run retries.
+  - Listing-day checks are one database query per poll, not one per IPO.
+  - Log lines say which alert failed.
+  - The add command rejects blank names, validates before touching D1, and warns before
+    I remove myself.
+  - An unsubscribe that doesn't say who it's for is ignored instead of hitting me.
+  - The footer sits inside the email card.
+  - The Worker compares signatures in constant time, with 5 more Worker tests.
+  - Tests and docs tidied. 316 Python tests and 12 Worker tests pass, all staged.
+- Verification caught a nasty one: once I put the real D1 credentials in my local `.env` (the
+  subscribers CLI needs them), `load_dotenv()` pointed the whole pytest suite at production D1,
+  along with my real Brevo key. The sandbox blocked every call, so nothing reached production.
+  Fixed with `tests/conftest.py`, which blanks those variables before config loads, plus
+  `tests/test_isolation.py`, which fails if the suite could ever reach production again
+  (I watched it fail first). 318 tests pass.
+- Docs pass:
+  - The spec is marked approved, with a "Changes during implementation" section for everything the reviews tightened.
+  - README warns that `python -m ipo_watcher.run` with the real D1 variables in `.env` emails every subscriber for real. It also gained a Tests section and explains per-person watch links and the unsubscribe confirm page.
+  - CLAUDE.md covers the account-level-error rule, the all-permanent backstop and the CLI's guards.
+  - Dropped the unused `CLOUDFLARE_TOKEN` line from `.env.example`.

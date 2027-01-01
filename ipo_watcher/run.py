@@ -110,18 +110,59 @@ def download_pending_pdfs(conn):
     log.info("Downloaded %d PDF(s)", downloaded)
 
 
-def _attach_watch_link(conn, row, company_id):
-    """Sets watch_link_text/watch_link_url on row, or leaves both unset if
-    the Worker isn't configured yet (watch_links returns None)."""
-    if db.is_watching(conn, company_id):
-        url = watch_links.build_unwatch_url(company_id)
+def _attach_watch_link(conn, row, company_id, subscriber_id):
+    """Sets watch_link_text/watch_link_url on row for this subscriber, or
+    leaves both unset if the Worker isn't configured yet (watch_links
+    returns None)."""
+    if db.is_watching(conn, subscriber_id, company_id):
+        url = watch_links.build_unwatch_url(company_id, subscriber_id)
         text = "Stop watching"
     else:
-        url = watch_links.build_watch_url(company_id)
+        url = watch_links.build_watch_url(company_id, subscriber_id)
         text = "Watch this IPO"
     if url is not None:
         row["watch_link_text"] = text
         row["watch_link_url"] = url
+
+
+def _is_done(outcome, subscriber_id, what):
+    """True when the outcome counts as delivered (SENT, or PERMANENT - the
+    address is dead, retrying won't help). Logs the subscriber id only,
+    never the email address."""
+    if outcome == notifier.SENT:
+        return True
+    if outcome == notifier.PERMANENT:
+        log.error("Permanent failure sending %s to subscriber %s; not retrying", what, subscriber_id)
+        return True
+    log.error("Transient failure sending %s to subscriber %s; will retry", what, subscriber_id)
+    return False
+
+
+# ponytail: a transient failure re-sends the whole batch to everyone; per-(subscriber, item) tracking if duplicates ever matter
+def _broadcast(conn, rows, send_fn, label):
+    """Sends rows to every active subscriber with their own watch links and
+    unsubscribe URL. Returns whether the caller should record its global
+    "sent" marker: False if anyone got TRANSIENT, or if nobody is active."""
+    subscribers = db.get_active_subscribers(conn)
+    if not subscribers:
+        log.warning("No active subscribers; not sending")
+        return False
+    record = True
+    sent_any = False
+    for sub in subscribers:
+        personal_rows = []
+        for r in rows:
+            row = dict(r)
+            _attach_watch_link(conn, row, row["company_id"], sub["id"])
+            personal_rows.append(row)
+        outcome = send_fn(sub["email"], personal_rows, watch_links.build_unsubscribe_url(sub["id"]))
+        sent_any = sent_any or outcome == notifier.SENT
+        if not _is_done(outcome, sub["id"], label):
+            record = False
+    if record and not sent_any:
+        log.error("all %s sends permanently failed; not recording", label)
+        return False
+    return record
 
 
 def send_pending_alert(conn):
@@ -129,42 +170,49 @@ def send_pending_alert(conn):
     if not rows:
         log.info("No new filings to alert on")
         return True
-    enriched_rows = []
-    for r in rows:
-        row = dict(r)
-        _attach_watch_link(conn, row, row["company_id"])
-        enriched_rows.append(row)
-    ok = notifier.send_alert(enriched_rows)
-    if ok:
+    if _broadcast(conn, rows, notifier.send_alert, "filings"):
         db.mark_notified(conn, [r["id"] for r in rows])
         log.info("Sent alert email for %d filing(s)", len(rows))
         return True
-    else:
-        log.error("Failed to send alert email for %d filing(s); will retry next run", len(rows))
-        return False
+    log.error("Alert email for %d filing(s) not fully sent; will retry next run", len(rows))
+    return False
 
 
-def send_listing_day_alerts(rows):
-    return notifier.send_listing_day_alert(rows)
+def send_listing_day_alerts(conn, rows):
+    ok = True
+    for sub in db.get_active_subscribers(conn):
+        mine = [
+            r for r in rows
+            if db.is_watching(conn, sub["id"], r["company_id"])
+            and not db.has_notified_listing_day(conn, sub["id"], r["company_id"])
+        ]
+        if not mine:
+            continue
+        outcome = notifier.send_listing_day_alert(sub["email"], mine, watch_links.build_unsubscribe_url(sub["id"]))
+        if _is_done(outcome, sub["id"], "listing-day alert"):
+            for r in mine:
+                db.record_listing_day_notification(conn, sub["id"], r["company_id"])
+        else:
+            ok = False
+    return ok
 
 
-def send_watch_rejected(company_name, reason):
-    return notifier.send_watch_rejected_email(company_name, reason)
+def send_watch_rejected(conn, subscriber, company_name, reason):
+    return notifier.send_watch_rejected_email(
+        subscriber["email"], company_name, reason, watch_links.build_unsubscribe_url(subscriber["id"])
+    )
 
 
 def send_application_open_alerts(conn, rows):
     """Thin wrapper so gmp_source.py's cron entry calls into run.py for
-    alerting, keeping gmp_source.py as
-    pure fetch/store. Also attaches each row's watch/unwatch link."""
-    for row in rows:
-        _attach_watch_link(conn, row, row["company_id"])
-    return notifier.send_application_open_alert(rows)
+    alerting, keeping gmp_source.py as pure fetch/store. True means the
+    caller should record the rows as sent."""
+    return _broadcast(conn, rows, notifier.send_application_open_alert, "opens-today")
 
 
-def send_watch_digest(conn):
-    today = datetime.datetime.now(config.IST).date().isoformat()
+def _watch_digest_rows(conn, subscriber_id, today):
     rows = []
-    for company_id in db.get_watched_company_ids(conn):
+    for company_id in db.get_watched_company_ids(conn, subscriber_id):
         s = db.get_latest_snapshot(conn, company_id)
         if s is None or s["status"] not in ("upcoming", "open"):
             continue
@@ -173,7 +221,7 @@ def send_watch_digest(conn):
             # sit frozen outside the 20-row window - skip rather than repeat
             # "not yet available" every day.
             continue
-        if db.has_sent_watch_digest_today(conn, company_id, today):
+        if db.has_sent_watch_digest_today(conn, subscriber_id, company_id, today):
             continue
         company_row = conn.execute("SELECT name FROM companies WHERE id = ?", (company_id,)).fetchone()
         close_date = s["close_date"]
@@ -189,15 +237,25 @@ def send_watch_digest(conn):
             "qib_times": s["qib_times"], "nii_times": s["nii_times"],
             "retail_times": s["retail_times"], "total_times": s["total_times"],
         }
-        _attach_watch_link(conn, digest_row, company_id)
+        _attach_watch_link(conn, digest_row, company_id, subscriber_id)
         rows.append(digest_row)
-    if not rows:
-        return True
-    if notifier.send_watch_digest_email(rows):
-        for r in rows:
-            db.record_watch_digest_notification(conn, r["company_id"], today)
-        return True
-    return False
+    return rows
+
+
+def send_watch_digest(conn):
+    today = datetime.datetime.now(config.IST).date().isoformat()
+    ok = True
+    for sub in db.get_active_subscribers(conn):
+        rows = _watch_digest_rows(conn, sub["id"], today)
+        if not rows:
+            continue
+        outcome = notifier.send_watch_digest_email(sub["email"], rows, watch_links.build_unsubscribe_url(sub["id"]))
+        if _is_done(outcome, sub["id"], "watch digest"):
+            for r in rows:
+                db.record_watch_digest_notification(conn, sub["id"], r["company_id"], today)
+        else:
+            ok = False
+    return ok
 
 
 def main(skip_pdf_download=False):
@@ -250,19 +308,18 @@ def send_subscription_threshold_alerts(conn):
         if not crossed:
             continue
         row = {
-            "company_name": s["company_name"], "crossed": crossed,
+            "company_id": company_id, "company_name": s["company_name"], "crossed": crossed,
             "qib_times": s["qib_times"], "nii_times": s["nii_times"],
             "retail_times": s["retail_times"], "total_times": s["total_times"],
             "close_date": s["close_date"],
             "is_final": s["close_date"] is not None and today > s["close_date"],
         }
-        _attach_watch_link(conn, row, company_id)
         rows.append(row)
         to_record.append((company_id, levels_by_metric))
     if not rows:
         return True
-    if not notifier.send_subscription_threshold_alert(rows):
-        log.error("Failed to send subscription threshold alert for %d IPO(s)", len(rows))
+    if not _broadcast(conn, rows, notifier.send_subscription_threshold_alert, "threshold"):
+        log.error("Subscription threshold alert for %d IPO(s) not fully sent; will retry", len(rows))
         return False
     for company_id, levels_by_metric in to_record:
         for metric, levels in levels_by_metric.items():

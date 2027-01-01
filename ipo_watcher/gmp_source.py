@@ -154,7 +154,6 @@ def poll_gmp_snapshots(conn):
         return {"matched": 0, "unmatched": 0, "skipped_errors": 0, "failed": True, "opens_today": [], "listed_today": []}
 
     today = _today()
-    watched_ids = set(db.get_watched_company_ids(conn))
     rows = parse_ipo_listing(response_json)
     total_entries = len(_extract_entries(response_json))
     skipped_errors = total_entries - len(rows)
@@ -163,6 +162,7 @@ def poll_gmp_snapshots(conn):
     opens_today_company_ids = set()
     listed_today = []
     listed_today_company_ids = set()
+    pending_listing_day = db.get_companies_with_pending_listing_day_watchers(conn)
     for row in rows:
         company_id = match_company(conn, row.company_name)
         if company_id is None:
@@ -192,16 +192,17 @@ def poll_gmp_snapshots(conn):
                 "open_date": row.open_date,
             })
             opens_today_company_ids.add(company_id)
-        # Listing-day detection is restricted to watched companies and
-        # retries until a real listing_price is available (IPO Guru can
-        # report status == "listed" before it populates the price) — see
+        # Listing-day detection is restricted to companies some active
+        # subscriber watches and hasn't yet been told about, and retries
+        # until a real listing_price is available (IPO Guru can report
+        # status == "listed" before it populates the price) — see
         # 2026-12-05-watch-ipo-design.md's "gmp_source.py changes".
+        # Per-subscriber recording happens in run.send_listing_day_alerts.
         if (
-            company_id in watched_ids
-            and row.status == "listed"
+            row.status == "listed"
             and row.listing_price is not None
             and company_id not in listed_today_company_ids
-            and not db.has_notified_listing_day(conn, company_id)
+            and company_id in pending_listing_day
         ):
             listed_today.append({
                 "company_id": company_id,
@@ -252,12 +253,8 @@ def main():
             else:
                 ok = False
         listed_today = poll_result.get("listed_today") or []
-        if listed_today:
-            if _run.send_listing_day_alerts(listed_today):
-                for row in listed_today:
-                    db.record_listing_day_notification(conn, row["company_id"])
-            else:
-                ok = False
+        if listed_today and not _run.send_listing_day_alerts(conn, listed_today):
+            ok = False
         if not _run.send_subscription_threshold_alerts(conn):
             ok = False
         if not _run.send_watch_digest(conn):

@@ -109,6 +109,45 @@ CREATE TABLE IF NOT EXISTS subscription_threshold_notifications (
     notified_at TEXT NOT NULL,
     UNIQUE(company_id, metric, level)
 );
+
+CREATE TABLE IF NOT EXISTS subscribers (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    email           TEXT NOT NULL UNIQUE,
+    name            TEXT,
+    active          INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL,
+    unsubscribed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS subscriber_watches (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscriber_id INTEGER NOT NULL REFERENCES subscribers(id),
+    company_id    INTEGER NOT NULL REFERENCES companies(id),
+    watched_at    TEXT NOT NULL,
+    UNIQUE(subscriber_id, company_id)
+);
+
+CREATE TABLE IF NOT EXISTS subscriber_watch_digest_notifications (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscriber_id INTEGER NOT NULL REFERENCES subscribers(id),
+    company_id    INTEGER NOT NULL REFERENCES companies(id),
+    digest_date   TEXT NOT NULL,
+    notified_at   TEXT NOT NULL,
+    UNIQUE(subscriber_id, company_id, digest_date)
+);
+
+CREATE TABLE IF NOT EXISTS subscriber_listing_day_notifications (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscriber_id INTEGER NOT NULL REFERENCES subscribers(id),
+    company_id    INTEGER NOT NULL REFERENCES companies(id),
+    notified_at   TEXT NOT NULL,
+    UNIQUE(subscriber_id, company_id)
+);
+
+CREATE TABLE IF NOT EXISTS migrations (
+    name       TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
 """
 
 
@@ -142,7 +181,44 @@ def init_db(conn):
     # missing open_date and every poll would crash on the first INSERT.
     _ensure_column(conn, "gmp_snapshots", "open_date", "TEXT")
     _backfill_ipo_snapshots(conn)
+    _seed_owner(conn)
     conn.commit()
+
+
+def _seed_owner(conn):
+    # Separate idempotent statements, no transaction (D1 has none). The copy
+    # of the frozen single-user tables is gated on the 'owner_watch_copy'
+    # marker, written last: a failure mid-way retries next run, and once
+    # written a later unwatch is never undone by re-copying.
+    email = _normalize_email(config.ALERT_TO)
+    if not email:
+        return
+    conn.execute(
+        "INSERT OR IGNORE INTO subscribers (email, name, active, created_at) VALUES (?, 'Owner', 1, ?)",
+        (email, _now_iso()),
+    )
+    if conn.execute("SELECT 1 FROM migrations WHERE name = 'owner_watch_copy'").fetchone():
+        return
+    owner_id = get_subscriber_by_email(conn, email)["id"]
+    conn.execute(
+        """INSERT OR IGNORE INTO subscriber_watches (subscriber_id, company_id, watched_at)
+           SELECT ?, company_id, watched_at FROM watched_companies""",
+        (owner_id,),
+    )
+    conn.execute(
+        """INSERT OR IGNORE INTO subscriber_watch_digest_notifications
+           (subscriber_id, company_id, digest_date, notified_at)
+           SELECT ?, company_id, digest_date, notified_at FROM watch_digest_notifications""",
+        (owner_id,),
+    )
+    conn.execute(
+        """INSERT OR IGNORE INTO subscriber_listing_day_notifications (subscriber_id, company_id, notified_at)
+           SELECT ?, company_id, notified_at FROM listing_day_notifications""",
+        (owner_id,),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO migrations (name, applied_at) VALUES ('owner_watch_copy', ?)", (_now_iso(),)
+    )
 
 
 def _backfill_ipo_snapshots(conn):
@@ -328,56 +404,141 @@ def record_threshold_notifications(conn, company_id, metric, levels):
     conn.commit()
 
 
-def add_watch(conn, company_id):
+def _normalize_email(email):
+    return (email or "").strip().lower()
+
+
+def add_subscriber(conn, name, email):
+    email = _normalize_email(email)
+    existing = get_subscriber_by_email(conn, email)
+    if existing is None:
+        cur = conn.execute(
+            "INSERT INTO subscribers (email, name, active, created_at) VALUES (?, ?, 1, ?)",
+            (email, name, _now_iso()),
+        )
+        conn.commit()
+        return cur.lastrowid, "added"
+    if existing["active"]:
+        conn.execute("UPDATE subscribers SET name = ? WHERE id = ?", (name, existing["id"]))
+        conn.commit()
+        return existing["id"], "updated"
     conn.execute(
-        "INSERT OR IGNORE INTO watched_companies (company_id, watched_at) VALUES (?, ?)",
-        (company_id, _now_iso()),
+        "UPDATE subscribers SET name = ?, active = 1, unsubscribed_at = NULL WHERE id = ?",
+        (name, existing["id"]),
+    )
+    conn.commit()
+    return existing["id"], "reactivated"
+
+
+def get_subscriber(conn, subscriber_id):
+    return conn.execute("SELECT * FROM subscribers WHERE id = ?", (subscriber_id,)).fetchone()
+
+
+def get_subscriber_by_email(conn, email):
+    return conn.execute(
+        "SELECT * FROM subscribers WHERE email = ?", (_normalize_email(email),)
+    ).fetchone()
+
+
+def get_owner(conn):
+    """The owner is whoever ALERT_TO names - never MIN(id)."""
+    email = _normalize_email(config.ALERT_TO)
+    return get_subscriber_by_email(conn, email) if email else None
+
+
+def get_active_subscribers(conn):
+    return conn.execute("SELECT * FROM subscribers WHERE active = 1 ORDER BY id").fetchall()
+
+
+def list_subscribers(conn):
+    return conn.execute("SELECT * FROM subscribers ORDER BY id").fetchall()
+
+
+def deactivate_subscriber(conn, subscriber_id):
+    # active = 1 guard keeps a repeat unsubscribe from moving unsubscribed_at.
+    conn.execute(
+        "UPDATE subscribers SET active = 0, unsubscribed_at = ? WHERE id = ? AND active = 1",
+        (_now_iso(), subscriber_id),
     )
     conn.commit()
 
 
-def remove_watch(conn, company_id):
-    conn.execute("DELETE FROM watched_companies WHERE company_id = ?", (company_id,))
-    conn.commit()
-
-
-def is_watching(conn, company_id):
-    row = conn.execute(
-        "SELECT 1 FROM watched_companies WHERE company_id = ? LIMIT 1", (company_id,)
-    ).fetchone()
-    return row is not None
-
-
-def get_watched_company_ids(conn):
-    return [row["company_id"] for row in conn.execute("SELECT company_id FROM watched_companies")]
-
-
-def has_sent_watch_digest_today(conn, company_id, digest_date):
-    row = conn.execute(
-        "SELECT 1 FROM watch_digest_notifications WHERE company_id = ? AND digest_date = ? LIMIT 1",
-        (company_id, digest_date),
-    ).fetchone()
-    return row is not None
-
-
-def record_watch_digest_notification(conn, company_id, digest_date):
+def add_watch(conn, subscriber_id, company_id):
     conn.execute(
-        "INSERT OR IGNORE INTO watch_digest_notifications (company_id, digest_date, notified_at) VALUES (?, ?, ?)",
-        (company_id, digest_date, _now_iso()),
+        "INSERT OR IGNORE INTO subscriber_watches (subscriber_id, company_id, watched_at) VALUES (?, ?, ?)",
+        (subscriber_id, company_id, _now_iso()),
     )
     conn.commit()
 
 
-def has_notified_listing_day(conn, company_id):
+def remove_watch(conn, subscriber_id, company_id):
+    conn.execute(
+        "DELETE FROM subscriber_watches WHERE subscriber_id = ? AND company_id = ?",
+        (subscriber_id, company_id),
+    )
+    conn.commit()
+
+
+def is_watching(conn, subscriber_id, company_id):
     row = conn.execute(
-        "SELECT 1 FROM listing_day_notifications WHERE company_id = ? LIMIT 1", (company_id,)
+        "SELECT 1 FROM subscriber_watches WHERE subscriber_id = ? AND company_id = ? LIMIT 1",
+        (subscriber_id, company_id),
     ).fetchone()
     return row is not None
 
 
-def record_listing_day_notification(conn, company_id):
+def get_watched_company_ids(conn, subscriber_id):
+    return [
+        row["company_id"] for row in conn.execute(
+            "SELECT company_id FROM subscriber_watches WHERE subscriber_id = ? ORDER BY company_id",
+            (subscriber_id,),
+        )
+    ]
+
+
+def has_sent_watch_digest_today(conn, subscriber_id, company_id, digest_date):
+    row = conn.execute(
+        """SELECT 1 FROM subscriber_watch_digest_notifications
+           WHERE subscriber_id = ? AND company_id = ? AND digest_date = ? LIMIT 1""",
+        (subscriber_id, company_id, digest_date),
+    ).fetchone()
+    return row is not None
+
+
+def record_watch_digest_notification(conn, subscriber_id, company_id, digest_date):
     conn.execute(
-        "INSERT OR IGNORE INTO listing_day_notifications (company_id, notified_at) VALUES (?, ?)",
-        (company_id, _now_iso()),
+        """INSERT OR IGNORE INTO subscriber_watch_digest_notifications
+           (subscriber_id, company_id, digest_date, notified_at) VALUES (?, ?, ?, ?)""",
+        (subscriber_id, company_id, digest_date, _now_iso()),
     )
     conn.commit()
+
+
+def has_notified_listing_day(conn, subscriber_id, company_id):
+    row = conn.execute(
+        "SELECT 1 FROM subscriber_listing_day_notifications WHERE subscriber_id = ? AND company_id = ? LIMIT 1",
+        (subscriber_id, company_id),
+    ).fetchone()
+    return row is not None
+
+
+def record_listing_day_notification(conn, subscriber_id, company_id):
+    conn.execute(
+        """INSERT OR IGNORE INTO subscriber_listing_day_notifications
+           (subscriber_id, company_id, notified_at) VALUES (?, ?, ?)""",
+        (subscriber_id, company_id, _now_iso()),
+    )
+    conn.commit()
+
+
+def get_companies_with_pending_listing_day_watchers(conn):
+    """Company ids some active subscriber watches and hasn't yet been sent
+    the listing-day email for. One query per poll, not one per company."""
+    return {
+        row["company_id"] for row in conn.execute(
+            """SELECT DISTINCT w.company_id FROM subscriber_watches w JOIN subscribers s ON s.id = w.subscriber_id
+               WHERE s.active = 1
+                 AND NOT EXISTS (SELECT 1 FROM subscriber_listing_day_notifications n
+                                 WHERE n.subscriber_id = w.subscriber_id AND n.company_id = w.company_id)"""
+        )
+    }

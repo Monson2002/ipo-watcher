@@ -2,7 +2,7 @@ name: Watch requests
 
 "on":
   repository_dispatch:
-    types: [watch-ipo, unwatch-ipo]
+    types: [watch-ipo, unwatch-ipo, unsubscribe]
 
 concurrency:
   group: ipo-watcher-db-write
@@ -28,9 +28,12 @@ jobs:
         run: uv sync --no-dev
 
       - name: Run the watch handler
-        run: uv run --no-dev python -m ipo_watcher.watch_handler "${{ github.event.action }}" "${{ github.event.client_payload.company_id }}"
+        run: uv run --no-dev python -m ipo_watcher.watch_handler "$EVENT_ACTION" "$COMPANY_ID" "$SUBSCRIBER_ID"
         env:
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EVENT_ACTION: ${{ github.event.action }}
+          COMPANY_ID: ${{ github.event.client_payload.company_id }}
+          SUBSCRIBER_ID: ${{ github.event.client_payload.subscriber_id }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
           ALERT_FROM: ${{ secrets.ALERT_FROM }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

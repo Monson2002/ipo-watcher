@@ -31,7 +31,7 @@ jobs:
       - name: Run the SEBI collector
         run: uv run --no-dev python -m ipo_watcher.run --skip-pdf-download
         env:
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
           ALERT_FROM: ${{ secrets.ALERT_FROM }}
           ALERT_TO: ${{ secrets.ALERT_TO }}
           WATCH_LINK_SECRET: ${{ secrets.WATCH_LINK_SECRET }}
